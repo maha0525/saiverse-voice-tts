@@ -79,7 +79,7 @@ def _resolve_ref_audio(ref_audio: Optional[str]) -> Optional[str]:
     return str(resolved)
 
 
-_API_ENGINES = {"openai_tts", "elevenlabs"}
+_API_ENGINES = {"openai_tts", "elevenlabs", "gemini_tts"}
 
 
 # 以下は合成パラメータ (profile の params) に含めず除外:
@@ -92,7 +92,7 @@ _EXCLUDED_KEYS = {
     "_enabled", "ref_audio", "ref_text", "engine",
     "auto_speak", "server_side_playback", "client_side_playback",
     "streaming", "output_device", "pronunciation_dict",
-    "openai_api_key", "elevenlabs_api_key",
+    "openai_api_key", "elevenlabs_api_key", "gemini_api_key",
     "gpt_sovits_remote_url", "gpt_sovits_remote_url_override",
     "gpt_sovits_remote_timeout_sec",
 }
@@ -180,7 +180,7 @@ def _try_addon_persona_config(persona_id: Optional[str]) -> Optional[Dict[str, A
     プロファイルとして有効と判定する条件:
     - ローカルエンジン (gpt_sovits / irodori): ``ref_audio`` がセットされている
     - 外部 GPT-SoVITS: URL がある (サーバーに登録済みの参照音声も利用可能)
-    - API エンジン (openai_tts / elevenlabs): ``ref_audio`` 不要
+    - API エンジン (openai_tts / elevenlabs / gemini_tts): ``ref_audio`` 不要
       (ref_audio は無視される。代わりに voice / voice_id がエンジン側で必要)
 
     上記いずれにも該当しなければ None を返し、後続の registry.json

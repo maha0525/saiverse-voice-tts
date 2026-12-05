@@ -2,6 +2,23 @@
 
 日付は ISO 8601 形式(JST)。バージョン採番はまだ付与していないため、日付とマージコミットハッシュで識別。
 
+## [0.8.0] - 2026-12-05 — Gemini TTS エンジン対応 (Voice Design の Voice ID 指定・有償キー優先)
+
+- クラウド TTS エンジン `gemini_tts` (`tools/speak/engine/gemini_tts.py`) を追加した。
+  Google Gemini の Interactions API (`POST /v1beta/interactions`, `stream=True`,
+  `audio/l16` 24kHz) を使ってストリーミング音声合成を行う (`httpx` のみで動作し、
+  追加のパッケージ導入は不要)。
+- Google AI Studio の Voice Design 等で作成した Voice ID (`voice_...` / `voicekey_...`)
+  やプリセット音声名 (`Kore` 等) を、ペルソナ別設定「**Gemini Voice ID**」
+  (`gemini_voice_id`) に指定して読み上げられる。モデルは「**Gemini TTS モデル**」
+  (`gemini_tts_model`) で `gemini-3.8-flash-tts` (既定) / `gemini-3.8-flash-lite-tts`
+  から選択可能。
+- API キーの解決順は アドオン UI「**Gemini API Key**」 → `config/default.json` →
+  環境変数 `GEMINI_API_KEY` (有償キー優先) → 環境変数 `GEMINI_FREE_API_KEY`
+  (有償キー未設定時のみフォールバック)。無料枠キーの 1 日あたりの厳しい回数制限を避けるため、
+  有償キーが設定されていれば常にそちらを使用する。
+- `addon.json` の `version` を `0.8.0` に上げた (`setup_version` は 4 のまま)。
+
 ## [0.7.0] - 2026-11-23 — ペルソナ別の音声テスト再生・WAV/ZIP 出力 (SAIVerse v0.3.35 以降が必要)
 
 ### ペルソナ別設定のすぐ下でテスト再生・WAV 保存・一括 ZIP 出力ができる

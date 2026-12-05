@@ -5,10 +5,10 @@
         "en": "Voice TTS"
     },
     "description": {
-        "ja": "GPT-SoVITS / Irodori-TTS / OpenAI TTS / ElevenLabs によるペルソナ発話の音声合成と再生。GPU が無い環境でもクラウド API 経由で利用可能。バックエンドPCのスピーカーとブラウザの両方に配信可能。",
-        "en": "Speech synthesis and playback for personas via GPT-SoVITS, Irodori-TTS, OpenAI TTS, and ElevenLabs. Works via cloud APIs on systems without GPUs. Streams to both backend PC speakers and web browsers."
+        "ja": "GPT-SoVITS / Irodori-TTS / OpenAI TTS / ElevenLabs / Gemini TTS によるペルソナ発話の音声合成と再生。GPU が無い環境でもクラウド API 経由で利用可能。バックエンドPCのスピーカーとブラウザの両方に配信可能。",
+        "en": "Speech synthesis and playback for personas via GPT-SoVITS, Irodori-TTS, OpenAI TTS, ElevenLabs, and Gemini TTS. Works via cloud APIs on systems without GPUs. Streams to both backend PC speakers and web browsers."
     },
-    "version": "0.7.0",
+    "version": "0.8.0",
     "manifest_version": 2,
     "setup_version": 4,
     "data_subdirs": {
@@ -28,8 +28,8 @@
                     {
                         "id": "cloud",
                         "label": {
-                            "ja": "OpenAI TTS / ElevenLabs (クラウド API。GPU 不要、API キーが必要)",
-                            "en": "OpenAI TTS / ElevenLabs (cloud APIs; no GPU needed, requires an API key)"
+                            "ja": "OpenAI TTS / ElevenLabs / Gemini TTS (クラウド API。GPU 不要、API キーが必要)",
+                            "en": "OpenAI TTS / ElevenLabs / Gemini TTS (cloud APIs; no GPU needed, requires an API key)"
                         },
                         "default": true
                     },
@@ -146,10 +146,10 @@
         {
             "key": "engine",
             "label": "TTS エンジン",
-            "description": "ペルソナの音声合成エンジン。gpt_sovits は外部サーバー URL を設定すると HTTP 合成、空欄ならローカル合成。irodori はローカル合成。ローカルエンジンは導入時に選んだものだけが使える (あとからアドオン管理の『選択肢を追加』で足せる)。openai_tts / elevenlabs はクラウド API で GPU 不要 (それぞれ OpenAI 音声 / ElevenLabs Voice ID を指定)。未選択時は gpt_sovits。",
+            "description": "ペルソナの音声合成エンジン。gpt_sovits は外部サーバー URL を設定すると HTTP 合成、空欄ならローカル合成。irodori はローカル合成。ローカルエンジンは導入時に選んだものだけが使える (あとからアドオン管理の『選択肢を追加』で足せる)。openai_tts / elevenlabs / gemini_tts はクラウド API で GPU 不要 (それぞれ OpenAI 音声 / ElevenLabs Voice ID / Gemini Voice ID を指定)。未選択時は gpt_sovits。",
             "type": "dropdown",
             "default": "gpt_sovits",
-            "options": ["gpt_sovits", "irodori", "openai_tts", "elevenlabs"],
+            "options": ["gpt_sovits", "irodori", "openai_tts", "elevenlabs", "gemini_tts"],
             "persona_configurable": true
         },
         {
@@ -184,6 +184,23 @@
             "type": "dropdown",
             "default": "eleven_flash_v2_5",
             "options": ["eleven_flash_v2_5", "eleven_multilingual_v2", "eleven_v3", "eleven_v4", "eleven_turbo_v2_5"],
+            "persona_configurable": true
+        },
+        {
+            "key": "gemini_voice_id",
+            "label": "Gemini Voice ID",
+            "description": "Google AI Studio (Speech Generation / Voice Design) で作成したボイス ID (voice_... / voicekey_...) またはプリセット音声名 (例: Kore, Puck) を貼り付け。エンジンが gemini_tts のときのみ使用される。",
+            "type": "text",
+            "placeholder": "例: voice_abc123... / Kore",
+            "persona_configurable": true
+        },
+        {
+            "key": "gemini_tts_model",
+            "label": "Gemini TTS モデル",
+            "description": "Gemini TTS で読み上げに使うモデル。gemini-3.8-flash-tts は表現力・声の再現度重視、gemini-3.8-flash-lite-tts は低レイテンシ・コスト重視。エンジンが gemini_tts のときのみ使用される。",
+            "type": "dropdown",
+            "default": "gemini-3.8-flash-tts",
+            "options": ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"],
             "persona_configurable": true
         },
         {
@@ -269,6 +286,16 @@
             "key": "elevenlabs_api_key",
             "label": "ElevenLabs API Key",
             "description": "ElevenLabs で使う API key。空欄なら環境変数 ELEVENLABS_API_KEY にフォールバック。https://elevenlabs.io/app/settings/api-keys",
+            "type": "password",
+            "default": "",
+            "persona_configurable": false,
+            "collapsible": true,
+            "default_collapsed": true
+        },
+        {
+            "key": "gemini_api_key",
+            "label": "Gemini API Key",
+            "description": "Gemini TTS で使う API key。空欄なら環境変数 GEMINI_API_KEY (有償) を優先使用し、未設定のときのみ GEMINI_FREE_API_KEY (無料枠・1日あたりの回数制限あり) にフォールバック。https://aistudio.google.com/apikey",
             "type": "password",
             "default": "",
             "persona_configurable": false,

@@ -13,14 +13,14 @@ SAIVerse 拡張パック。ペルソナが発話したテキストを、ペル�
 - **サーバー側再生デバイスの選択** — アドオン管理 UI からサーバー側の出力先(既定デバイス/リモート オーディオ/特定スピーカー等)を選択
 - **SAIVerse アドオン基盤対応** — メッセージバブルに🔊再生ボタンが自動表示。ペルソナごとに自動発話の ON/OFF、参照音声の差し替え、モード切替が UI から可能
 - **エンジン切替可能な設計** — GPT-SoVITS / Irodori-TTS の 2 エンジン、アドオン管理 UI の「TTS エンジン」ドロップダウンでペルソナ別に切替可能
-- **ローカル / 外部サーバー / クラウド API** — GPT-SoVITS はローカル合成または指定した HTTP サーバー、Irodori-TTS はローカル合成、OpenAI / ElevenLabs はクラウド API
+- **ローカル / 外部サーバー / クラウド API** — GPT-SoVITS はローカル合成または指定した HTTP サーバー、Irodori-TTS はローカル合成、OpenAI / ElevenLabs / Gemini TTS はクラウド API
 - **Markdown/URI 自動除去** — ペルソナ応答中のリンク URL やマークアップは読み上げない
 
 ## 導入 (アドオンカタログ — 正規の経路)
 
 v0.6.0 から、SAIVerse の **アドオン管理 → カタログ** から導入できます (Windows / Linux / Mac)。導入時に「使う音声エンジンを選んでください」と訊かれるので、使うものを選びます (複数可):
 
-- **OpenAI TTS / ElevenLabs** — クラウド API。GPU 不要、API キーを入れるだけ
+- **OpenAI TTS / ElevenLabs / Gemini TTS** — クラウド API。GPU 不要、API キーを入れるだけ
 - **GPT-SoVITS** — ローカル合成。数 GB をダウンロード。Windows / Linux は NVIDIA GPU 推奨、Mac は動作未確認 (Apple silicon のみ。Intel Mac 向けの torch 2.11 は配布されていない)
 - **Irodori-TTS** — 同上
 
@@ -170,16 +170,17 @@ setup.bat irodori
 
 より詳しいセットアップ手順(`setup.bat irodori` の内部動作、ログ観点等)は [SETUP.md](SETUP.md#irodori-tts-を使う場合) を、エンジン別パラメータの一覧は [voice_profiles/README.md](voice_profiles/README.md) を、内部設計は [ARCHITECTURE.md](ARCHITECTURE.md) を参照してください。
 
-## クラウド TTS エンジン (OpenAI / ElevenLabs)
+## クラウド TTS エンジン (OpenAI / ElevenLabs / Gemini TTS)
 
-GPU を持たないユーザー向けに、API 経由の TTS エンジンを 2 種類用意しています。**追加のソフトウェアインストール不要、API key を入れるだけ**で使えます。アドオン管理 UI でペルソナ別に切替可能。
+GPU を持たないユーザー向けに、API 経由の TTS エンジンを 3 種類用意しています。**追加のソフトウェアインストール不要、API key を入れるだけ**で使えます。アドオン管理 UI でペルソナ別に切替可能。
 
 | エンジン | 特徴 | コスト感 (100 文字 1 回) |
 |---|---|---|
 | **OpenAI TTS** | preset 9 voices、ボイスクローン無し、設定が最小 | 約 $0.0015 (≈ 0.2 円、`tts-1`) |
 | **ElevenLabs** | ボイスクローン対応 (Instant Voice Cloning)、品質最上位 | 月額制 ($5〜)、 100 文字 = 50 credit |
+| **Gemini TTS** | Voice Design (`voice_...`)・プリセット音声対応、SAIVerse の `GEMINI_API_KEY` (有償優先、未設定時のみ `GEMINI_FREE_API_KEY`) をそのまま流用可能 | 従量課金 ([Gemini API Pricing](https://ai.google.dev/gemini-api/docs/pricing) 参照) |
 
-詳細な API key 取得手順、料金プラン、Voice ID の作り方、トラブルシューティングは [SETUP.md の「クラウド TTS エンジン」](SETUP.md#クラウド-tts-エンジン-openai--elevenlabs-を使う場合) を参照してください。
+詳細な API key 取得手順、料金プラン、Voice ID の作り方、トラブルシューティングは [SETUP.md の「クラウド TTS エンジン」](SETUP.md#クラウド-tts-エンジン-openai--elevenlabs--gemini-tts-を使う場合) を参照してください。
 
 > 読み方辞書 (pronunciation_dict)、「音声を再生成」⟲ ボタンはどちらのエンジンでも引き続き動作します (engine 非依存)。
 
@@ -214,6 +215,7 @@ GPU を持たないユーザー向けに、API 経由の TTS エンジンを 2 �
 | **Irodori-TTS** | 約 12 秒(モデルロード含む) | 約 1.4 秒 | ○ | 0.3〜0.35x | 約 2GB | 疑似ストリーミング(文単位チャンキング) |
 | **OpenAI TTS** (クラウド) | 約 0.5〜1 秒 (API 接続) | 約 0.5〜1 秒 | ○ | 0.3x 程度 (API 側) | 0 (API のみ) | ネイティブ対応 (HTTP chunked) |
 | **ElevenLabs** (クラウド) | 約 0.5〜1 秒 (API 接続) | 約 0.5〜1 秒 | ◎ (クローン可) | 0.3x 程度 (API 側) | 0 (API のみ) | ネイティブ対応 (HTTP chunked) |
+| **Gemini TTS** (クラウド) | 約 0.5〜1 秒 (API 接続) | 約 0.5〜1 秒 | ◎ (Voice Design 可) | API 依存 | 0 (API のみ) | ネイティブ対応 (SSE PCM ストリーム) |
 
 > RTF = 合成時間 ÷ 出力音声長。小さいほど高速。Irodori の RTF 0.3x は「音声長の約 3 分の 1 の時間で合成が完了する」= リアルタイム再生に十分追いつく速度。
 
@@ -222,9 +224,10 @@ GPU を持たないユーザー向けに、API 経由の TTS エンジンを 2 �
 - **GPU あり / 完全ローカル運用**: GPT-SoVITS が既定・推奨。日本語実績が多く、ネイティブストリーミングで話し始めが最速。ペルソナごとに別の声質傾向を試したいなら Irodori-TTS に切替
 - **GPU 無し / 手軽に試したい**: OpenAI TTS。API key だけで preset 9 voices から選べる。ボイスクローンは無いが安価で安定
 - **GPU 無し + ボイスクローンしたい**: ElevenLabs。ダッシュボードで Instant Voice Cloning して voice_id を取得 → addon UI に貼り付け。品質高いが課金
+- **GPU 無し + Gemini の Voice Design を使いたい**: Gemini TTS。Google AI Studio で Voice Design した `voice_...` ID (またはプリセット音声名) を addon UI に貼り付け。SAIVerse の `GEMINI_API_KEY` (有償優先、未設定時のみ `GEMINI_FREE_API_KEY`) をそのまま利用可能
 - **長文(30 秒以上)の読み上げを頻繁に行う**: いずれもストリーミング対応だが、Irodori は固定コストが大きい分長文で RTF が有利。API 系は文字数課金なので長文連発は注意
 
-`setup.bat` はデフォルトで GPT-SoVITS を導入します。Irodori 追加は [Irodori-TTS を使う](#irodori-tts-を使う) を、クラウドエンジン (OpenAI / ElevenLabs) のセットアップは [クラウド TTS エンジン (OpenAI / ElevenLabs)](#クラウド-tts-エンジン-openai--elevenlabs) を参照。
+`setup.bat` はデフォルトで GPT-SoVITS を導入します。Irodori 追加は [Irodori-TTS を使う](#irodori-tts-を使う) を、クラウドエンジン (OpenAI / ElevenLabs / Gemini TTS) のセットアップは [クラウド TTS エンジン (OpenAI / ElevenLabs / Gemini TTS)](#クラウド-tts-エンジン-openai--elevenlabs--gemini-tts) を参照。
 
 ## ファイル構成
 
