@@ -92,11 +92,27 @@ class GPTSoVITSEngine(TTSEngine):
     def __init__(self, engine_config: Dict[str, Any]):
         super().__init__(engine_config)
         self._tts = None
-        self._last_ref: Optional[str] = None
+        # (ref_audio path, mtime_ns, size)。UI からの差し替えは同名パス
+        # (ref_audio.wav) への上書きになるため、パス文字列だけだと更新を検知できない。
+        self._last_ref: Optional[tuple[str, Optional[int], Optional[int]]] = None
         # 読み込み後に実際に使っている device (音声合成サーバーの /health が報告する)
         self.device: Optional[str] = None
         self._ref_language = self.config.get("ref_language", "ja")
         self._target_language = self.config.get("target_language", "ja")
+
+    @staticmethod
+    def _ref_signature(ref_audio: str) -> tuple[str, Optional[int], Optional[int]]:
+        try:
+            st = os.stat(ref_audio)
+            return (ref_audio, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (ref_audio, None, None)
+
+    def _ensure_ref_audio(self, ref_audio: str) -> None:
+        sig = self._ref_signature(ref_audio)
+        if sig[1] is None or sig != self._last_ref:
+            self._tts.set_ref_audio(ref_audio)
+            self._last_ref = sig
 
     _torchaudio_patched = False
 
@@ -270,9 +286,7 @@ class GPTSoVITSEngine(TTSEngine):
         inputs = self._build_inputs(text, ref_audio, ref_text, params, streaming=False)
 
         with _cwd(_EXTERNAL_REPO):
-            if ref_audio != self._last_ref:
-                self._tts.set_ref_audio(ref_audio)
-                self._last_ref = ref_audio
+            self._ensure_ref_audio(ref_audio)
 
             chunks: list[np.ndarray] = []
             sr = 32000
@@ -303,9 +317,7 @@ class GPTSoVITSEngine(TTSEngine):
         inputs = self._build_inputs(text, ref_audio, ref_text, params, streaming=True)
 
         with _cwd(_EXTERNAL_REPO):
-            if ref_audio != self._last_ref:
-                self._tts.set_ref_audio(ref_audio)
-                self._last_ref = ref_audio
+            self._ensure_ref_audio(ref_audio)
 
             for sr_chunk, audio_chunk in self._tts.run(inputs):
                 yield SynthesisChunk(
