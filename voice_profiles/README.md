@@ -65,7 +65,7 @@ voice_profiles/
 
 | フィールド | 必須 | 説明 |
 |---|---|---|
-| `engine` | 必須 | `gpt_sovits`(既定) / `irodori` |
+| `engine` | 必須 | `gpt_sovits`(既定) / `irodori` / `openai_tts` / `elevenlabs` / `gemini_tts` |
 | `ref_audio` | ローカル合成で必須 | `samples/` 以下の相対パス(絶対パスも可)。外部 GPT-SoVITS にペルソナ ID のプロファイルが登録済みなら省略可能 |
 | `ref_text` | エンジン依存 | gpt_sovits は必須(wav の**正確な**書き起こし)。irodori は無視されるので空でよい |
 | `params` | 任意 | エンジン別の生成パラメータ(下記参照) |
@@ -105,6 +105,17 @@ UI に URL を入力した場合は UI が優先されます (UI が空欄なら
 > Irodori の ref_text 欄は無視されるので空でよい(上流 API が ref_wav からのみ話者特徴を抽出する)。
 >
 > `ref_audio` は GPT-SoVITS と Irodori で同じ wav を使い回せる。要件は「3〜10 秒、日本語の肉声、背景雑音なし」で共通。
+
+#### gemini_tts
+
+`ref_audio` / `ref_text` は不要 (無視されます)。API キーは UI 設定 `gemini_api_key` → `config/default.json` → `GEMINI_API_KEY` (有償優先) → `GEMINI_FREE_API_KEY` (未設定時のみ) の順で解決されます。
+
+| キー | 既定値 | 説明 |
+|---|---|---|
+| `voice_id` / `gemini_voice_id` | (必須) | Google AI Studio の Voice Design で発行された ID (`voice_...`) またはプリセット音声名 (`Kore` 等) |
+| `model` / `gemini_tts_model` | `gemini-3.8-flash-tts` | 使用する Gemini TTS モデル (`gemini-3.8-flash-tts` / `gemini-3.8-flash-lite-tts`) |
+| `style` | (未指定) | 任意。`speech_metadata.style` として渡す発話スタイル指定 |
+| `language` | (自動判定) | 任意。`speech_config[].language` を明示したい場合のみ指定 |
 
 ## 参照音声の準備ガイド
 

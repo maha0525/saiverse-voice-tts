@@ -156,7 +156,7 @@ Get-Content $log -Wait -Tail 0 | Select-String "Irodori|speak_as_persona|first c
 
 通常は触らなくて OK。チューニングしたい場合のエンジン別パラメータ一覧は [voice_profiles/README.md](voice_profiles/README.md#params-に指定できる項目エンジン別) を参照してください。`truncation_factor=0.75` は `irodori.py` 内のハードコード(ゴミ音声抑制の要で変更非推奨、設計理由は [ARCHITECTURE.md](ARCHITECTURE.md) 参照)。
 
-## クラウド TTS エンジン (OpenAI / ElevenLabs) を使う場合
+## クラウド TTS エンジン (OpenAI / ElevenLabs / Gemini TTS) を使う場合
 
 GPU を持たないユーザー向けの選択肢。**追加のソフトウェアインストール不要**で、API key を入れるだけで使えます。
 
@@ -239,6 +239,29 @@ GPU を持たないユーザー向けの選択肢。**追加のソフトウェ�
 > モデル別 credit レート: `eleven_flash_v2_5` (既定) と `eleven_turbo_v2_5` は **0.5 credit/char**、`eleven_multilingual_v2` は **1 credit/char**。`eleven_v3` / `eleven_v4` のレートは [ElevenLabs Pricing](https://elevenlabs.io/pricing) を参照。
 > 月初リセット、未使用分は失効。
 
+### Gemini TTS のセットアップ
+
+#### 1. API キーについて
+
+SAIVerse 本体の `.env` に設定済みの Gemini API キーをそのまま流用できます。
+
+- **優先順位**: アドオン UI の「**Gemini API Key**」 → `config/default.json` の `engines.gemini_tts.api_key` → 環境変数 **`GEMINI_API_KEY` (有償キー優先)** → 環境変数 **`GEMINI_FREE_API_KEY` (無料キー)**
+- 無料枠キーは 1 日あたりの回数制限が厳しいため、有償キー (`GEMINI_API_KEY`) が設定されていればそちらを常に使い、`GEMINI_API_KEY` が未設定のときのみ `GEMINI_FREE_API_KEY` にフォールバックします。
+- 別のプロジェクトで作成した Voice ID を使いたい場合など、TTS だけ別キーにしたいときはアドオン UI の「Gemini API Key」(グローバル設定・アコーディオン) に入力してください。
+
+#### 2. Voice ID の用意 (Google AI Studio)
+
+1. [Google AI Studio (Generate Speech)](https://aistudio.google.com/generate-speech) を開く
+   - **重要**: Voice Design で作成したカスタムボイス (`voice_...`) は **作成した Google Cloud プロジェクト (API キー)** に紐づきます。SAIVerse で使う API キーと同じプロジェクトで作成してください。
+2. **Voice Design** で声を作成し、発行された Voice ID (`voice_...`) をコピーする (プリセット音声を使う場合は `Kore` / `Puck` などの音声名でも可)
+
+#### 3. SAIVerse に登録
+
+1. (必要時のみ) アドオン管理 → Voice TTS → デフォルトの「**Gemini API Key**」に入力 (SAIVerse の `GEMINI_API_KEY` を使う場合は空欄で OK)
+2. ペルソナ別設定 → 「**TTS エンジン**」を `gemini_tts` に変更
+3. 「**Gemini Voice ID**」に取得した Voice ID (`voice_...` またはプリセット名) を貼り付け
+4. 「**Gemini TTS モデル**」を選択 (既定は `gemini-3.8-flash-tts`。速度・コスト重視なら `gemini-3.8-flash-lite-tts`)
+
 ### 既存ペルソナのエンジン切替
 
 既に GPT-SoVITS / Irodori で運用しているペルソナをクラウド系に切り替える場合、**ペルソナごとに「TTS エンジン」を変えれば OK**。一部だけ openai_tts、他は GPT-SoVITS、というハイブリッドも可能 (`registry.json` も併用可)。
@@ -251,6 +274,7 @@ GPU を持たないユーザー向けの選択肢。**追加のソフトウェ�
 - **HTTP 429**: レートリミット。1 回はリトライされるが続けば backoff、しばらく待つ
 - **ElevenLabs HTTP 422**: voice_id がアカウントに存在しない、または別アカウントで作った Voice ID を貼っている
 - **ElevenLabs HTTP 402 (`paid_plan_required`)**: 無料プランでは、ボイスライブラリから追加した他の人の声を API から使えません (ElevenLabs のサイトの読み上げ画面では使えても、SAIVerse からは使えない)。自分で作った声 (Instant Voice Cloning) か、ElevenLabs が最初から用意している声を使うか、有料プランにしてください。モデルを変えても通りません
+- **Gemini TTS HTTP 404 / 403 / 400 (Voice ID 不一致)**: Voice Design で作った `voice_...` ID は作成したプロジェクトの API キーからのみ参照できます。AI Studio で作成したプロジェクトと SAIVerse の `GEMINI_API_KEY` が一致しているか確認してください。また無料キー (`GEMINI_FREE_API_KEY`) のみ設定時は 1 日あたりの回数制限で HTTP 429 になりやすいため、有償の `GEMINI_API_KEY` の設定を推奨します
 
 ## 詳細セットアップ(手動)
 

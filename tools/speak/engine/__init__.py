@@ -38,6 +38,9 @@ def create_engine(name: str, engine_config: Dict[str, Any]) -> TTSEngine:
     if name == "elevenlabs":
         from .elevenlabs import ElevenLabsEngine
         return ElevenLabsEngine(engine_config)
+    if name == "gemini_tts":
+        from .gemini_tts import GeminiTTSEngine
+        return GeminiTTSEngine(engine_config)
     raise ValueError(f"Unknown TTS engine: {name}")
 
 
