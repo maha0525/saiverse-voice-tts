@@ -87,7 +87,15 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             # part of the protocol, rather than a failed request.
             if method == "get" and path.startswith("/profiles/") and response.status_code == 404:
                 return response
-            response.raise_for_status()
+            if response.status_code >= 400:
+                reason = self._error_reason(response)
+                suffix = f": {reason}" if reason else ""
+                msg = (
+                    f"remote GPT-SoVITS {method.upper()} {path} failed: "
+                    f"HTTP {response.status_code}{suffix}"
+                )
+                LOGGER.error("%s", msg)
+                raise RuntimeError(msg)
             return response
         except requests.RequestException as exc:
             LOGGER.error("remote GPT-SoVITS %s %s failed: %s", method.upper(), path, exc)
@@ -255,11 +263,14 @@ class RemoteGPTSoVITSEngine(TTSEngine):
     def _error_reason(response: requests.Response) -> str:
         try:
             body = response.json()
-            if isinstance(body, dict) and body.get("error"):
-                return str(body["error"])
+            if isinstance(body, dict):
+                for key in ("error", "detail"):
+                    val = body.get(key)
+                    if val:
+                        return str(val)
         except ValueError:
             pass
-        return (response.text or response.reason or "")[:300]
+        return (response.text or response.reason or "").strip()[:300]
 
     def _stream_chunks(
         self, profile_id: str, text: str, params: Dict[str, Any],
@@ -288,9 +299,10 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             raise RuntimeError(f"remote GPT-SoVITS POST /synthesize failed: {exc}") from exc
         try:
             if response.status_code >= 400:
+                reason = self._error_reason(response)
+                suffix = f": {reason}" if reason else ""
                 raise RuntimeError(
-                    f"remote GPT-SoVITS POST /synthesize failed: HTTP {response.status_code}: "
-                    f"{self._error_reason(response)}"
+                    f"remote GPT-SoVITS POST /synthesize failed: HTTP {response.status_code}{suffix}"
                 )
             frames: "queue.Queue[Any]" = queue.Queue()
             threading.Thread(

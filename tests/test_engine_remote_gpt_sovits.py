@@ -331,6 +331,33 @@ class RemoteEngineTests(unittest.TestCase):
                 self.http.put.return_value = _response(body={"ok": True})
                 self.http.post.return_value = _response(content=_wav())
 
+    def test_http_errors_carry_server_reason_from_json_and_text(self):
+        self.http.get.return_value = _response(404)
+        self.http.put.return_value = _response(
+            status=400,
+            body={
+                "ok": False,
+                "error": "ref_audio is 10.82 s long; GPT-SoVITS needs a reference between 3 and 10 seconds",
+            },
+        )
+        with self.assertLogs(self.engine.__module__, level="ERROR") as logs:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"HTTP 400: ref_audio is 10\.82 s long; GPT-SoVITS needs a reference between 3 and 10 seconds",
+            ):
+                self._synthesize()
+        self.assertTrue(any("10.82 s long" in line for line in logs.output))
+
+        # FastAPI 等が返す {"detail": ...} 形式でも理由を拾えること
+        self.http.put.return_value = _response(status=422, body={"detail": "ref_text is empty"})
+        with self.assertRaisesRegex(RuntimeError, "HTTP 422: ref_text is empty"):
+            self._synthesize()
+
+        # 非 JSON のプレーンテキスト応答でも理由を拾えること
+        self.http.put.return_value = _response(status=400, content=b"plain bad request")
+        with self.assertRaisesRegex(RuntimeError, "HTTP 400: plain bad request"):
+            self._synthesize()
+
     def test_rejected_upload_prevents_synthesis(self):
         self.http.get.return_value = _response(404)
         self.http.put.return_value = _response(body={"ok": False})
