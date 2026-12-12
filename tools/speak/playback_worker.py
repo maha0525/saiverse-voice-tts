@@ -780,14 +780,38 @@ class _TTSWorker:
         audio: np.ndarray,
         sample_rate: int,
         output_device: Optional[int] = None,
+        abort_event: Optional[threading.Event] = None,
     ) -> None:
+        if abort_event is not None and abort_event.is_set():
+            return
         try:
             import sounddevice as sd  # type: ignore
         except ImportError:
             LOGGER.warning("sounddevice not installed; skipping playback.")
             return
         try:
-            sd.play(audio, sample_rate, device=output_device, blocking=True)
+            if abort_event is None:
+                sd.play(audio, sample_rate, device=output_device, blocking=True)
+                return
+            sd.play(audio, sample_rate, device=output_device, blocking=False)
+            stream = None
+            get_stream = getattr(sd, "get_stream", None)
+            if callable(get_stream):
+                try:
+                    stream = get_stream()
+                except Exception:
+                    stream = None
+            try:
+                while stream is not None and getattr(stream, "active", False):
+                    if abort_event.wait(timeout=0.05):
+                        break
+            finally:
+                stop_fn = getattr(sd, "stop", None)
+                if callable(stop_fn):
+                    try:
+                        stop_fn()
+                    except Exception:
+                        pass
         except Exception as exc:
             LOGGER.error("sounddevice playback failed: %s", exc)
 
@@ -1479,51 +1503,86 @@ class _TTSWorker:
         if job.message_id and job.generation < self._current_generation(job.message_id):
             return
 
+        non_stream_abort = threading.Event()
+        if job.message_id:
+            self._register_abort_event(job.message_id, job.generation, non_stream_abort)
+            if non_stream_abort.is_set():
+                self._unregister_abort_event(job.message_id, non_stream_abort)
+                return
         try:
-            result = engine.synthesize(
-                text=tts_text,
-                ref_audio=ref_audio,
-                ref_text=ref_text,
-                params=synthesis_params,
-            )
-        except Exception as exc:
-            LOGGER.error("TTS synthesis failed (engine=%s): %s", engine_name, exc)
-            # 導入時に選ばなかったエンジンを指定したときもここに来る (専用環境が
-            # 無く、子プロセス側の _prepare_sys_path が失敗する)。待ち表示を
-            # 回し続けない。
+            try:
+                synth_fn = engine.synthesize
+                try:
+                    synth_sig = inspect.signature(synth_fn)
+                except (TypeError, ValueError):
+                    synth_sig = None
+                if synth_sig is not None and "abort_event" in synth_sig.parameters:
+                    result = synth_fn(
+                        text=tts_text,
+                        ref_audio=ref_audio,
+                        ref_text=ref_text,
+                        params=synthesis_params,
+                        abort_event=non_stream_abort,
+                    )
+                else:
+                    result = synth_fn(
+                        text=tts_text,
+                        ref_audio=ref_audio,
+                        ref_text=ref_text,
+                        params=synthesis_params,
+                    )
+            except Exception as exc:
+                if non_stream_abort.is_set():
+                    return
+                LOGGER.error("TTS synthesis failed (engine=%s): %s", engine_name, exc)
+                # 導入時に選ばなかったエンジンを指定したときもここに来る (専用環境が
+                # 無く、子プロセス側の _prepare_sys_path が失敗する)。待ち表示を
+                # 回し続けない。
+                self._clear_preempt_state(job.message_id, job.generation)
+                notify_no_audio(
+                    job.message_id,
+                    f"synthesis failed (engine={engine_name}): {exc}",
+                    pulse_id=job.pulse_id,
+                )
+                return
+
+            if (
+                result is None
+                or non_stream_abort.is_set()
+                or (job.message_id and job.generation < self._current_generation(job.message_id))
+            ):
+                LOGGER.debug(
+                    "Discarding stale non-streaming TTS result: job=%s msg=%s gen=%d",
+                    job.job_id, job.message_id, job.generation,
+                )
+                return
+
+            wav_path: Optional[Path] = None
+            try:
+                wav_path = self._save_wav(result.audio, result.sample_rate, job.job_id)
+                LOGGER.debug("TTS wav saved: %s (%d ms)", wav_path, result.duration_ms)
+            except Exception as exc:
+                LOGGER.warning("Failed to save wav: %s", exc)
+
+            preempt_flag = self._consume_preempt_flag(job.message_id, job.generation)
             self._clear_preempt_state(job.message_id, job.generation)
-            notify_no_audio(
-                job.message_id,
-                f"synthesis failed (engine={engine_name}): {exc}",
-                pulse_id=job.pulse_id,
-            )
-            return
+            if wav_path is not None:
+                _notify_audio_ready(
+                    job.message_id, wav_path, version=job.job_id,
+                    pulse_id=job.pulse_id,
+                    preempt=preempt_flag,
+                )
 
-        if job.message_id and job.generation < self._current_generation(job.message_id):
-            LOGGER.debug(
-                "Discarding stale non-streaming TTS result: job=%s msg=%s gen=%d",
-                job.job_id, job.message_id, job.generation,
-            )
-            return
-
-        wav_path: Optional[Path] = None
-        try:
-            wav_path = self._save_wav(result.audio, result.sample_rate, job.job_id)
-            LOGGER.debug("TTS wav saved: %s (%d ms)", wav_path, result.duration_ms)
-        except Exception as exc:
-            LOGGER.warning("Failed to save wav: %s", exc)
-
-        preempt_flag = self._consume_preempt_flag(job.message_id, job.generation)
-        self._clear_preempt_state(job.message_id, job.generation)
-        if wav_path is not None:
-            _notify_audio_ready(
-                job.message_id, wav_path, version=job.job_id,
-                pulse_id=job.pulse_id,
-                preempt=preempt_flag,
-            )
-
-        if server_side_playback:
-            self._play(result.audio, result.sample_rate, output_device=resolved_device)
+            if server_side_playback:
+                self._play(
+                    result.audio,
+                    result.sample_rate,
+                    output_device=resolved_device,
+                    abort_event=non_stream_abort if job.message_id else None,
+                )
+        finally:
+            if job.message_id:
+                self._unregister_abort_event(job.message_id, non_stream_abort)
 
     def _run(self) -> None:
         last_gc = 0.0

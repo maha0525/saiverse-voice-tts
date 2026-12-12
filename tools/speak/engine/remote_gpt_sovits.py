@@ -492,18 +492,36 @@ class RemoteGPTSoVITSEngine(TTSEngine):
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
+        abort_event: Optional[threading.Event] = None,
     ) -> SynthesisResult:
         params = params or {}
         profile_id = self._profile_id(params)
         started = time.monotonic()
         try:
+            if abort_event is not None and abort_event.is_set():
+                return None  # type: ignore[return-value]
             protocol = self._prepare(profile_id, ref_audio, ref_text)
+            if abort_event is not None and abort_event.is_set():
+                return None  # type: ignore[return-value]
             if protocol >= STREAM_PROTOCOL:
                 # The same params as streaming playback, so the fallback
                 # re-synthesis of a sentence sounds the same.
-                result = _join(list(self._stream_chunks(profile_id, text, params)))
+                chunks = list(
+                    self._stream_chunks(profile_id, text, params, abort_event=abort_event)
+                )
+                if abort_event is not None and abort_event.is_set():
+                    return None  # type: ignore[return-value]
+                result = _join(chunks)
             else:
-                result = self._synthesize_wav(profile_id, text)
+                if abort_event is None:
+                    result = self._synthesize_wav(profile_id, text)
+                else:
+                    maybe_result = self._synthesize_wav_cancellable(
+                        profile_id, text, abort_event,
+                    )
+                    if maybe_result is None:
+                        return None  # type: ignore[return-value]
+                    result = maybe_result
         except (OSError, ValueError, sf.SoundFileError) as exc:
             raise self._file_failure(profile_id, exc) from exc
         except RuntimeError as exc:

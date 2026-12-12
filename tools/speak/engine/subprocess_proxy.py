@@ -432,18 +432,26 @@ class SubprocessTTSEngine(TTSEngine):
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
+        abort_event: Optional[threading.Event] = None,
     ) -> SynthesisResult:
         with self._lock:
-            self._ensure_synced_worker()
+            if abort_event is not None and abort_event.is_set():
+                return None  # type: ignore[return-value]
+            if not self._ensure_synced_worker(abort_event=abort_event):
+                return None  # type: ignore[return-value]
             request_sent = False
             finished = False
+            aborted_mid_request = False
             result: Optional[SynthesisResult] = None
             try:
                 self._send("synthesize", text, ref_audio, ref_text, params)
                 request_sent = True
                 timeout = _FRAME_TIMEOUT if self._warm else _FIRST_LOAD_TIMEOUT
                 while True:
-                    payload = self._next_payload(timeout)
+                    payload = self._next_payload(timeout, abort_event=abort_event)
+                    if payload is _ABORTED:
+                        aborted_mid_request = True
+                        return None  # type: ignore[return-value]
                     timeout = _FRAME_TIMEOUT
                     kind, value = ipc.decode_response(payload)
                     if kind == "result":
@@ -465,7 +473,12 @@ class SubprocessTTSEngine(TTSEngine):
                         raise RuntimeError(f"voice-tts worker: {value}")
             finally:
                 if request_sent and not finished and self._proc is not None:
-                    self._drain_until_end(_ABORT_DRAIN_TIMEOUT)
+                    if aborted_mid_request or (
+                        abort_event is not None and abort_event.is_set()
+                    ):
+                        self._needs_resync = True
+                    else:
+                        self._drain_until_end(_ABORT_DRAIN_TIMEOUT)
             if result is None:
                 raise RuntimeError("voice-tts worker: no audio produced")
             return result

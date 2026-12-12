@@ -506,3 +506,74 @@ def test_reset_interrupts_engine_blocked_waiting_for_next_chunk(tmp_path):
     assert ev_names == ["audio_ready", "audio_preempt", "audio_ready", "audio_completed"]
     assert events[2]["data"]["preempt"] is True
     assert events[2]["data"]["audio_stream_url"].endswith(f"?v={j_final}")
+
+
+def test_reset_interrupts_non_streaming_server_side_playback(tmp_path):
+    """streaming=False + server_side_playback=True stops commentary playback on reset."""
+    events: list = []
+    meta: list = []
+    host_mods = _make_fake_host_modules(events, meta)
+    playing_started = threading.Event()
+    stopped_count = 0
+    play_calls: list[tuple[int, bool]] = []
+
+    class _FakeStream:
+        def __init__(self, stay_active: bool):
+            self.active = stay_active
+
+    current_stream = _FakeStream(False)
+
+    def _fake_play(audio, sr, device=None, blocking=False):
+        nonlocal current_stream
+        play_calls.append((len(audio), blocking))
+        if len(play_calls) == 1:
+            # First (commentary) playback would otherwise play for a long time.
+            current_stream = _FakeStream(True)
+            playing_started.set()
+        else:
+            # Second (final_answer) playback finishes cleanly.
+            current_stream = _FakeStream(False)
+
+    def _fake_stop():
+        nonlocal stopped_count
+        stopped_count += 1
+        current_stream.active = False
+
+    fake_sd = types.ModuleType("sounddevice")
+    fake_sd.play = _fake_play  # type: ignore[attr-defined]
+    fake_sd.get_stream = lambda: current_stream  # type: ignore[attr-defined]
+    fake_sd.stop = _fake_stop  # type: ignore[attr-defined]
+
+    engine = _FakeStreamEngine({
+        "考えるね。": [(np.full(1600, 0.2, dtype=np.float32), 16000)],
+        "答えだよ！": [(np.full(2400, 0.5, dtype=np.float32), 16000)],
+    })
+    setup = _make_setup(engine, streaming=False)
+    setup.effective["server_side_playback"] = True
+
+    worker = playback_worker._TTSWorker()
+    msg_id = "msg-nonstream-server"
+    with patch.dict(sys.modules, {**host_mods, "sounddevice": fake_sd}), \
+         patch.object(worker, "_prepare_synthesis", return_value=setup), \
+         patch.object(worker, "_apply_pronunciation", side_effect=lambda t, *_: t), \
+         patch.object(playback_worker, "_out_dir", return_value=tmp_path):
+        try:
+            worker.enqueue("考えるね。", "p1", message_id=msg_id, pulse_id="pulse-ns", sub_seq=1, is_final=False)
+            assert playing_started.wait(timeout=5.0)
+
+            t0 = time.monotonic()
+            worker.reset_message_stream(msg_id, pulse_id="pulse-ns")
+            worker.enqueue("答えだよ！", "p1", message_id=msg_id, pulse_id="pulse-ns", sub_seq=2, is_final=True)
+            worker._queue.join()
+            assert time.monotonic() - t0 < 2.0
+        finally:
+            worker.shutdown()
+
+    # Commentary playback was interrupted non-blockingly and stopped via sd.stop(),
+    # then final_answer played and emitted audio_ready(preempt=True).
+    assert len(play_calls) == 2
+    assert play_calls[0] == (1600, False)
+    assert play_calls[1] == (2400, False)
+    assert stopped_count >= 2
+    assert [e["event"] for e in events] == ["audio_ready", "audio_preempt", "audio_ready"]
+    assert events[2]["data"]["preempt"] is True
