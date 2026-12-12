@@ -577,3 +577,109 @@ def test_reset_interrupts_non_streaming_server_side_playback(tmp_path):
     assert stopped_count >= 2
     assert [e["event"] for e in events] == ["audio_ready", "audio_preempt", "audio_ready"]
     assert events[2]["data"]["preempt"] is True
+
+
+@pytest.mark.parametrize("engine_kind", ["openai_tts", "elevenlabs", "gemini_tts"])
+def test_cloud_engines_interrupt_blocked_httpx_stream_on_abort(engine_kind):
+    """OpenAI / ElevenLabs / Gemini TTS engines all accept abort_event and wake
+    immediately from blocked httpx.stream() connects and chunk waits."""
+    import base64
+    from contextlib import contextmanager
+    import httpx
+    from tools.speak.engine.elevenlabs import ElevenLabsEngine
+    from tools.speak.engine.gemini_tts import GeminiTTSEngine
+    from tools.speak.engine.openai_tts import OpenAITTSEngine
+
+    pcm_chunk = (np.full(2400, 0.25, dtype=np.float32) * 32767.0).astype(np.int16).tobytes()
+    sse_line = "data: " + json.dumps({
+        "event_type": "step.delta",
+        "delta": {
+            "type": "audio",
+            "data": base64.b64encode(pcm_chunk).decode("ascii"),
+            "sample_rate": 24000,
+        },
+    })
+
+    release_stream = threading.Event()
+    entered_block = threading.Event()
+    closed_stream = threading.Event()
+
+    class _BlockingHttpxResponse:
+        status_code = 200
+        stream = None
+
+        def raise_for_status(self):
+            pass
+
+        def read(self):
+            return b""
+
+        def iter_bytes(self):
+            yield pcm_chunk
+            entered_block.set()
+            release_stream.wait(timeout=10.0)
+            yield pcm_chunk
+
+        def iter_lines(self):
+            yield sse_line
+            yield ""
+            entered_block.set()
+            release_stream.wait(timeout=10.0)
+            yield sse_line
+            yield ""
+
+    @contextmanager
+    def _fake_httpx_stream(*_args, **_kwargs):
+        try:
+            yield _BlockingHttpxResponse()
+        finally:
+            closed_stream.set()
+
+    if engine_kind == "openai_tts":
+        engine = OpenAITTSEngine({"api_key": "sk-test"})
+        params = {"voice": "alloy"}
+    elif engine_kind == "elevenlabs":
+        engine = ElevenLabsEngine({"api_key": "el-test"})
+        params = {"elevenlabs_voice_id": "v-test"}
+    else:
+        engine = GeminiTTSEngine({"api_key": "gm-test"})
+        params = {"gemini_voice_id": "Kore"}
+
+    with patch.object(httpx, "stream", side_effect=_fake_httpx_stream):
+        abort_ev = threading.Event()
+        gen = engine.synthesize_stream("長い独り言。", params=params, abort_event=abort_ev)
+        first = next(gen)
+        assert first.audio.size > 0
+        assert entered_block.wait(timeout=2.0)
+
+        t0 = time.monotonic()
+        abort_ev.set()
+        rest = list(gen)
+        elapsed = time.monotonic() - t0
+        assert rest == []
+        assert elapsed < 1.0
+
+        release_stream.set()
+        assert closed_stream.wait(timeout=2.0)
+
+        # Also test non-streaming synthesize() interrupted BEFORE first chunk arrives
+        release_stream.clear()
+        closed_stream.clear()
+        abort_ev2 = threading.Event()
+
+        @contextmanager
+        def _blocking_connect(*_args, **_kwargs):
+            release_stream.wait(timeout=10.0)
+            try:
+                yield _BlockingHttpxResponse()
+            finally:
+                closed_stream.set()
+
+        with patch.object(httpx, "stream", side_effect=_blocking_connect):
+            threading.Timer(0.1, abort_ev2.set).start()
+            t1 = time.monotonic()
+            res = engine.synthesize("接続待ち。", params=params, abort_event=abort_ev2)
+            assert res is None
+            assert time.monotonic() - t1 < 1.0
+            release_stream.set()
+            assert closed_stream.wait(timeout=2.0)
