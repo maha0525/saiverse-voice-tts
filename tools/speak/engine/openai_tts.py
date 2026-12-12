@@ -48,6 +48,7 @@ _RETRY_BASE_SLEEP = 1.5  # 秒、429 / 5xx は短いリトライ
 class OpenAITTSEngine(TTSEngine):
     name = "openai_tts"
     supports_streaming = True
+    concurrent_requests = True  # 依頼ごとに独立した HTTP 接続
 
     def __init__(self, engine_config: Dict[str, Any]):
         super().__init__(engine_config)

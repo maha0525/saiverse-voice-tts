@@ -37,8 +37,8 @@ _AUDIO_STREAM_PATH = "tools._loaded.speak.audio_stream"
 def _install_fake_audio_stream(q: "Queue") -> None:
     """``subscribe`` が渡した queue をそのまま返すダミーを注入する。"""
     mod = types.ModuleType(_AUDIO_STREAM_PATH)
-    mod.subscribe = lambda message_id: q  # type: ignore[attr-defined]
-    mod.has_stream = lambda message_id: True  # type: ignore[attr-defined]
+    mod.subscribe = lambda message_id, **_kwargs: q  # type: ignore[attr-defined]
+    mod.has_stream = lambda message_id, **_kwargs: True  # type: ignore[attr-defined]
     sys.modules[_AUDIO_STREAM_PATH] = mod
 
 
@@ -130,8 +130,8 @@ class StreamBodyConsumerWaitTest(unittest.IsolatedAsyncioTestCase):
     async def test_missing_stream_ends_without_yielding(self) -> None:
         """subscribe が None を返したら (stream 破棄済み) 何も yield せず終わる。"""
         mod = types.ModuleType(_AUDIO_STREAM_PATH)
-        mod.subscribe = lambda message_id: None  # type: ignore[attr-defined]
-        mod.has_stream = lambda message_id: False  # type: ignore[attr-defined]
+        mod.subscribe = lambda message_id, **_kwargs: None  # type: ignore[attr-defined]
+        mod.has_stream = lambda message_id, **_kwargs: False  # type: ignore[attr-defined]
         sys.modules[_AUDIO_STREAM_PATH] = mod
 
         import api_routes  # noqa: E402

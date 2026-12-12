@@ -275,6 +275,27 @@ class SubprocessTTSEngine(TTSEngine):
             raise RuntimeError("voice-tts worker exited unexpectedly")
         return payload  # type: ignore[return-value]
 
+    def _discard_rest(self, timeout: float) -> None:
+        """送った依頼の応答を、終了フレーム (``end``) まで読み捨てる。
+
+        呼び出し側が途中で合成をやめたときと、エラーフレームを受け取ったときに
+        呼ぶ。読み残すと、次の依頼がこの応答の残りを自分の音として受け取って
+        しまう。子プロセスは依頼を途中で止められないので、終わるまで待つ。待つ
+        上限は普段の受け取りと同じ (超えたら子プロセスを作り直す) — 短くすると、
+        普通に合成中の子プロセスを落として、モデルの読み込みからやり直させる。
+        """
+        try:
+            while True:
+                kind, _value = ipc.decode_response(self._next_payload(timeout))
+                if kind == "end":
+                    return
+                if kind != "error":
+                    self._warm = True
+                timeout = _FRAME_TIMEOUT
+        except Exception as exc:
+            LOGGER.warning("voice-tts worker: could not finish an abandoned response: %s", exc)
+            self._kill_worker()
+
     # -- TTSEngine interface -------------------------------------------
 
     def synthesize_stream(
@@ -288,22 +309,29 @@ class SubprocessTTSEngine(TTSEngine):
             self._ensure_worker()
             self._send("stream", text, ref_audio, ref_text, params)
             timeout = _FRAME_TIMEOUT if self._warm else _FIRST_LOAD_TIMEOUT
-            while True:
-                payload = self._next_payload(timeout)
-                timeout = _FRAME_TIMEOUT
-                kind, value = ipc.decode_response(payload)
-                if kind == "chunk":
-                    self._warm = True
-                    audio, sr = value
-                    yield SynthesisChunk(audio=audio.copy(), sample_rate=sr)
-                elif kind == "result":  # 念のため (stream では通常来ない)
-                    self._warm = True
-                    audio, sr, _dur = value
-                    yield SynthesisChunk(audio=audio.copy(), sample_rate=sr)
-                elif kind == "end":
-                    return
-                elif kind == "error":
-                    raise RuntimeError(f"voice-tts worker: {value}")
+            ended = False
+            try:
+                while True:
+                    payload = self._next_payload(timeout)
+                    timeout = _FRAME_TIMEOUT
+                    kind, value = ipc.decode_response(payload)
+                    if kind == "chunk":
+                        self._warm = True
+                        audio, sr = value
+                        yield SynthesisChunk(audio=audio.copy(), sample_rate=sr)
+                    elif kind == "result":  # 念のため (stream では通常来ない)
+                        self._warm = True
+                        audio, sr, _dur = value
+                        yield SynthesisChunk(audio=audio.copy(), sample_rate=sr)
+                    elif kind == "end":
+                        ended = True
+                        return
+                    elif kind == "error":
+                        raise RuntimeError(f"voice-tts worker: {value}")
+            finally:
+                # _proc が None = 応答なし・終了で既に落としてある
+                if not ended and self._proc is not None:
+                    self._discard_rest(timeout)
 
     def synthesize(
         self,
@@ -336,6 +364,7 @@ class SubprocessTTSEngine(TTSEngine):
                 elif kind == "end":
                     break
                 elif kind == "error":
+                    self._discard_rest(timeout)
                     raise RuntimeError(f"voice-tts worker: {value}")
             if result is None:
                 raise RuntimeError("voice-tts worker: no audio produced")

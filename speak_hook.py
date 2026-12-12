@@ -19,6 +19,7 @@ from tools._loaded.speak.playback_worker import (
     enqueue_tts,
     get_effective_params,
     notify_no_audio,
+    reset_tts_stream,
 )
 from tools._loaded.speak.text_cleaner import clean_text_for_tts
 
@@ -102,6 +103,15 @@ def on_persona_speak(
     # sub_seq / is_final が無ければ従来の 「1 message = 1 sub-text」 動作。
     sub_seq = _kwargs.get("sub_seq")
     is_final = _kwargs.get("is_final", True)
+    # Phase 分け応答 (commentary → final_answer) の打ち切り信号。
+    # _enabled / claim_message_voice / auto_speak をすべて通過した後に処理することで、
+    # Godot Vessel 担当発話や auto_speak=false のときに誤った audio_preempt を出さない。
+    if bool(_kwargs.get("reset_stream", False)):
+        reset_tts_stream(message_id, pulse_id=pulse_id)
+        LOGGER.debug(
+            "voice-tts speak_hook reset stream: persona=%s msg=%s pulse=%s sub_seq=%s",
+            persona_id, message_id, pulse_id, sub_seq,
+        )
 
     # Pipeline Streaming finalize signal: ``text_for_voice=""`` + ``is_final=True``
     # は 「sub-speak で全テキスト受信済、 voice-tts 側は stream close + wav 保存

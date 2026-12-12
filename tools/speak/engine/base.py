@@ -35,6 +35,10 @@ class SynthesisChunk:
 class TTSEngine(ABC):
     name: str = "base"
     supports_streaming: bool = False
+    # 一つのインスタンスを同時に複数の合成で使ってよいか。False なら、打ち切られた
+    # 合成の後片づけが終わるまで次の合成を待たせる (interruptible.py)。依頼ごとに
+    # 独立した接続を張り、インスタンスの状態を変えないエンジンだけ True にする。
+    concurrent_requests: bool = False
 
     def __init__(self, engine_config: Dict[str, Any]):
         self.config = engine_config or {}

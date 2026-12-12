@@ -11,8 +11,10 @@ import io
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -24,6 +26,7 @@ _SPEAK_DIR = _PACK_ROOT / "tools" / "speak"
 
 from tools.speak.engine import subprocess_ipc as ipc  # noqa: E402
 from tools.speak.engine import subprocess_proxy  # noqa: E402
+from tools.speak.engine.interruptible import iter_interruptible  # noqa: E402
 from tools.speak.engine.subprocess_proxy import SubprocessTTSEngine  # noqa: E402
 
 
@@ -54,6 +57,16 @@ while True:
         continue
     if text == "HANG":
         time.sleep(30)
+        continue
+    if text in ("SLOW", "STALL"):
+        write_frame(proto_out, encode_chunk(np.array([77.0], dtype=np.float32), 32000))
+        time.sleep(30 if text == "STALL" else 0.5)
+        write_frame(proto_out, encode_chunk(np.array([78.0], dtype=np.float32), 32000))
+        write_frame(proto_out, encode_end())
+        continue
+    if text == "FINAL":
+        write_frame(proto_out, encode_chunk(np.array([99.0], dtype=np.float32), 32000))
+        write_frame(proto_out, encode_end())
         continue
     if text == "WHOAMI":
         # 起動の形を親へ返す: [--engine の値が irodori か, 環境変数の目印]
@@ -199,6 +212,73 @@ class SubprocessProxyTests(unittest.TestCase):
             with self.assertRaises(subprocess_proxy.WorkerEnvError):
                 list(eng.synthesize_stream("hello", ref_audio="/x.wav"))
             self.assertIsNone(eng._proc)
+        finally:
+            eng.close()
+
+    def _assert_final_only(self, eng):
+        chunks = list(eng.synthesize_stream("FINAL", ref_audio="/x.wav"))
+        self.assertEqual([c.audio.tolist() for c in chunks], [[99.0]])
+
+    def test_stopping_midway_keeps_the_child_and_does_not_leak_into_the_next_request(self):
+        """途中でやめても、残りを読み捨てて同じ子プロセス (モデル) を使い続ける。"""
+        eng = SubprocessTTSEngine("gpt_sovits", {})
+        try:
+            gen = eng.synthesize_stream("SLOW", ref_audio="/x.wav")
+            self.assertEqual(next(gen).audio.tolist(), [77.0])
+            pid = eng._proc.pid
+            gen.close()
+            self.assertEqual(eng._proc.pid, pid)
+            self._assert_final_only(eng)
+            self.assertEqual(eng._proc.pid, pid)
+        finally:
+            eng.close()
+
+    def test_child_that_stops_answering_after_an_early_stop_is_replaced(self):
+        """残りが普段の上限を超えても来なければ、子プロセスを作り直す。"""
+        eng = SubprocessTTSEngine("gpt_sovits", {})
+        try:
+            gen = eng.synthesize_stream("STALL", ref_audio="/x.wav")
+            next(gen)
+            real_next = eng._next_payload
+            with mock.patch.object(eng, "_next_payload", lambda _timeout: real_next(0.3)):
+                gen.close()
+            self.assertIsNone(eng._proc)
+            self._assert_final_only(eng)
+        finally:
+            eng.close()
+
+    def test_error_response_does_not_leak_its_end_frame(self):
+        """エラーの後に来る終了フレームが、次の依頼の応答に混ざらない。"""
+        eng = SubprocessTTSEngine("gpt_sovits", {})
+        try:
+            for call in (
+                lambda: list(eng.synthesize_stream("BOOM", ref_audio="/x.wav")),
+                lambda: eng.synthesize("BOOM", ref_audio="/x.wav"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    call()
+                self._assert_final_only(eng)
+        finally:
+            eng.close()
+
+    def test_interrupted_caller_leaves_at_once_and_next_request_is_clean(self):
+        """打ち切りで呼び出し側はすぐ抜け、次の依頼は同じ子プロセスで正しく返る。"""
+        eng = SubprocessTTSEngine("gpt_sovits", {})
+        try:
+            abort = threading.Event()
+            stream = iter_interruptible(
+                eng, lambda: eng.synthesize_stream("SLOW", ref_audio="/x.wav"), abort,
+            )
+            self.assertEqual(next(stream).audio.tolist(), [77.0])
+            pid = eng._proc.pid
+            abort.set()
+            self.assertEqual(list(stream), [])
+            chunks = list(iter_interruptible(
+                eng, lambda: eng.synthesize_stream("FINAL", ref_audio="/x.wav"),
+                threading.Event(),
+            ))
+            self.assertEqual([c.audio.tolist() for c in chunks], [[99.0]])
+            self.assertEqual(eng._proc.pid, pid)
         finally:
             eng.close()
 

@@ -33,7 +33,7 @@ import re
 import urllib.parse
 import zipfile
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -99,18 +99,25 @@ def _playback_worker_module() -> Any:
     return sys.modules.get("tools._loaded.speak.playback_worker")
 
 
-def subscribe_stream(message_id: str) -> Any:
+def subscribe_stream(
+    message_id: str,
+    version: Optional[str] = None,
+    *,
+    create_placeholder: bool = True,
+) -> Any:
     mod = _audio_stream_module()
     if mod is None:
         return None
-    return mod.subscribe(message_id)
+    return mod.subscribe(
+        message_id, version=version, create_placeholder=create_placeholder,
+    )
 
 
-def has_active_stream(message_id: str) -> bool:
+def has_active_stream(message_id: str, version: Optional[str] = None) -> bool:
     mod = _audio_stream_module()
     if mod is None:
         return False
-    return bool(mod.has_stream(message_id))
+    return bool(mod.has_stream(message_id, version=version))
 
 
 def _resolve_audio_file(fs_path: str) -> Path | None:
@@ -213,18 +220,28 @@ async def get_audio(
 _CONSUMER_POLL_INTERVAL = 0.5
 
 
-async def _stream_body(message_id: str) -> AsyncIterator[bytes]:
+async def _stream_body(
+    message_id: str,
+    version: Optional[str] = None,
+    *,
+    pre_subscribed_queue: Any = None,
+) -> AsyncIterator[bytes]:
     """Yield MP3 bytes from the in-process broadcast stream as they arrive.
 
     Each call to this generator subscribes a new private consumer queue to
-    the broadcast. The queue is seeded with frames already emitted so that
-    multiple clients (browser + retry + curl 等) can all replay the full
-    stream from the start.
+    the broadcast (or consumes ``pre_subscribed_queue`` when already attached
+    atomically by ``stream_audio``). The queue is seeded with frames already
+    emitted so that multiple clients (browser + retry + curl 等) can all replay
+    the full stream from the start.
 
     The wait for each chunk is bounded by ``_CONSUMER_POLL_INTERVAL`` so that
     the executor thread is never pinned by a stream that never closes.
     """
-    q = subscribe_stream(message_id)
+    q = (
+        pre_subscribed_queue
+        if pre_subscribed_queue is not None
+        else subscribe_stream(message_id, version=version, create_placeholder=False)
+    )
     if q is None:
         # Race: stream was discarded between the pre-check in stream_audio
         # and this generator starting. End the stream so the client retries
@@ -249,6 +266,7 @@ async def _stream_body(message_id: str) -> AsyncIterator[bytes]:
 @router.get("/audio/{message_id}/stream")
 async def stream_audio(
     message_id: str,
+    v: Optional[str] = None,
     manager: Any = Depends(_get_manager_dep()),
 ) -> StreamingResponse:
     """Chunked MP3 stream consumed live while synthesis is in progress.
@@ -260,17 +278,22 @@ async def stream_audio(
       - MP3 is a pure concatenation of frames with no container-level size
         requirement, so chunked transfer works natively in all browsers.
 
-    If no stream is open for this message_id (合成完了後 or 合成未開始),
-    returns 404 so the client falls back to the non-streaming audio_path
-    URL which serves the completed WAV file.
+    If no stream is open for this message_id (破棄済み or 合成未開始 or
+    旧 version クエリ), returns 404 so the client falls back cleanly.
     """
-    if not has_active_stream(message_id):
+    if not has_active_stream(message_id, version=v):
+        raise HTTPException(
+            status_code=404,
+            detail="no active stream (use /audio/{message_id} for completed file)",
+        )
+    q = subscribe_stream(message_id, version=v, create_placeholder=False)
+    if q is None:
         raise HTTPException(
             status_code=404,
             detail="no active stream (use /audio/{message_id} for completed file)",
         )
     return StreamingResponse(
-        _stream_body(message_id),
+        _stream_body(message_id, version=v, pre_subscribed_queue=q),
         media_type="audio/mpeg",
     )
 
@@ -327,6 +350,21 @@ async def regenerate_audio(
                 status_code=404,
                 detail=f"message_id {message_id} not found in building histories",
             )
+        if not text:
+            # Prefer final_answer when output_phases metadata is present so
+            # manual regeneration matches the final answer rather than commentary.
+            found_meta = found.get("metadata") if isinstance(found, dict) else None
+            raw_phases = found_meta.get("output_phases") if isinstance(found_meta, dict) else None
+            if isinstance(raw_phases, list):
+                finals = [
+                    str(entry.get("text") or "").strip()
+                    for entry in raw_phases
+                    if isinstance(entry, dict)
+                    and entry.get("phase") == "final_answer"
+                    and str(entry.get("text") or "").strip()
+                ]
+                if finals:
+                    text = "\n".join(finals)
         text = text or found.get("content") or ""
         persona_id = persona_id or found.get("persona_id")
         source = "history"

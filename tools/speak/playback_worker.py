@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 import numpy as np
 
 from .engine import TTSEngine, create_engine
+from .engine.interruptible import call_interruptible, exclusive_use, iter_interruptible
 from .profiles import get_profile
 from .text_cleaner import clean_text_for_tts
 from . import audio_stream
@@ -55,6 +56,9 @@ _FLOW_LEAD_LOW_SECONDS = 3.0
 # gateway → ESP32 forward の startup、 ブラウザ HTML5 audio canplay 等)。
 # 1 秒は推測値で、 実観測より小さく見積もる (= lead を大きめに出して安全側)。
 _FLOW_SUBSCRIBER_STARTUP_ALPHA = 1.0
+# サーバーのスピーカーへ一度に書き込む秒数。書き込みは鳴り終わる近くまで戻らない
+# ので、一文が丸ごと一つの断片で来るエンジンでも途中で打ち切れるように刻む。
+_SPEAKER_WRITE_SECONDS = 0.1
 
 
 def _get_active_message_id() -> Optional[str]:
@@ -151,6 +155,7 @@ def _notify_stream_ready(
     message_id: Optional[str],
     version: Optional[str] = None,
     pulse_id: Optional[str] = None,
+    preempt: bool = False,
 ) -> None:
     """Broadcast audio_ready at stream open time.
 
@@ -192,6 +197,8 @@ def _notify_stream_ready(
         event_data: Dict[str, Any] = {"audio_stream_url": stream_url}
         if pulse_id is not None:
             event_data["pulse_id"] = pulse_id
+        if preempt:
+            event_data["preempt"] = True
         emit_addon_event(
             addon=_ADDON_NAME,
             event="audio_ready",
@@ -202,12 +209,37 @@ def _notify_stream_ready(
         LOGGER.warning("emit_addon_event(stream_ready) failed for msg=%s: %s", message_id, exc)
 
 
+def _notify_audio_preempt(
+    message_id: Optional[str],
+    pulse_id: Optional[str] = None,
+    reason: str = "phase_final_answer",
+) -> None:
+    """Broadcast audio_preempt so clients immediately stop commentary audio for ``message_id``."""
+    if not message_id:
+        return
+    try:
+        from saiverse.addon_events import emit_addon_event  # type: ignore
+
+        event_data: Dict[str, Any] = {"reason": reason}
+        if pulse_id is not None:
+            event_data["pulse_id"] = pulse_id
+        emit_addon_event(
+            addon=_ADDON_NAME,
+            event="audio_preempt",
+            message_id=message_id,
+            data=event_data,
+        )
+    except Exception as exc:
+        LOGGER.warning("emit_addon_event(audio_preempt) failed for msg=%s: %s", message_id, exc)
+
+
 def _notify_audio_ready(
     message_id: Optional[str],
     wav_path: Path,
     event_name: str = "audio_ready",
     version: Optional[str] = None,
     pulse_id: Optional[str] = None,
+    preempt: bool = False,
 ) -> None:
     """Register wav metadata and broadcast a completion event.
 
@@ -264,6 +296,8 @@ def _notify_audio_ready(
         event_data: Dict[str, Any] = {"audio_path": audio_path}
         if pulse_id is not None:
             event_data["pulse_id"] = pulse_id
+        if preempt:
+            event_data["preempt"] = True
         emit_addon_event(
             addon=_ADDON_NAME,
             event=event_name,
@@ -417,6 +451,17 @@ class _Job:
     # 必ず True 扱い。
     sub_seq: Optional[int] = None
     is_final: bool = True
+    # Monotonic stream generation per message_id (incremented by reset_message_stream
+    # on commentary -> final_answer preemption). Stale-generation jobs are skipped.
+    generation: int = 0
+
+
+@dataclass
+class _ResetJob:
+    """Serialized stream teardown request executed exclusively on the worker thread."""
+    message_id: str
+    pulse_id: Optional[str] = None
+    generation: int = 0
 
 
 class VoiceUnavailable(Exception):
@@ -527,11 +572,14 @@ class _MessageState:
     initial_job_id: Optional[str] = None
     # 累積発話時間 (= wav 保存時のデバッグ用)
     t_start: Optional[float] = None
+    # Stream generation and cooperative abort signal for phase preemption
+    generation: int = 0
+    abort_event: threading.Event = field(default_factory=threading.Event)
 
 
 class _TTSWorker:
     def __init__(self) -> None:
-        self._queue: "queue.Queue[Optional[Union[_Job, _PieceJob, _DirectJob]]]" = queue.Queue()
+        self._queue: "queue.Queue[Optional[Union[_Job, _ResetJob, _PieceJob, _DirectJob]]]" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         # (engine name, remote transport) -> engine. transport is () for the
@@ -541,13 +589,142 @@ class _TTSWorker:
         # engine when only that server's timeout setting changes.
         self._remote_engine_keys: Dict[tuple, tuple] = {}
         # Pipeline Streaming で同 message_id の sub-text 群が共有する状態。
-        # _process は 1 worker thread から逐次 access するので競合しないが、
-        # 「is_final=True の job が完了した時に state を drop」 を確実にする
-        # ため明示的に管理する。
+        # _process / _process_reset は 1 worker thread から逐次 access する不変条件。
         self._message_states: Dict[str, _MessageState] = {}
+        # 下の三つを守る。「いまの世代か」の確認と知らせの送信を一続きで行う間も
+        # 持つ (_publish_if_current) ので、持ったまま取り直せる RLock。
+        self._state_lock = threading.RLock()
+        self._message_generations: Dict[str, int] = {}
+        self._message_abort_events: Dict[str, threading.Event] = {}
+        self._preempt_next_gen: Dict[str, int] = {}
         self._config: Dict[str, Any] = {}
         self._config_loaded = False
         self._lock = threading.Lock()
+
+    def _ensure_preempt_state(self) -> None:
+        """Lazily initialize preemption state for tests that construct _TTSWorker via __new__."""
+        if not hasattr(self, "_state_lock"):
+            self._state_lock = threading.RLock()
+        if not hasattr(self, "_message_generations"):
+            self._message_generations = {}
+        if not hasattr(self, "_message_abort_events"):
+            self._message_abort_events = {}
+        if not hasattr(self, "_preempt_next_gen"):
+            self._preempt_next_gen = {}
+
+    def _publish_if_current(
+        self, message_id: Optional[str], generation: int, publish: Callable[[], None],
+    ) -> bool:
+        """打ち切られていなければ ``publish()`` で画面へ知らせる。
+
+        確認と送信の間に打ち切りが挟まると、画面は「止めて」の後に古い声の
+        「鳴らして」を受け取ってしまう。世代を進める側 (reset_message_stream) と
+        同じロックの中で送り、古い声の知らせが必ず「止めて」より前に出るか、
+        まったく出ないかのどちらかにする。
+        """
+        self._ensure_preempt_state()
+        with self._state_lock:
+            if message_id and generation < self._message_generations.get(message_id, 0):
+                return False
+            publish()
+            return True
+
+    def _current_generation(self, message_id: Optional[str]) -> int:
+        if not message_id:
+            return 0
+        self._ensure_preempt_state()
+        # 一回の読み取りなのでロックは取らない。取ると、_publish_if_current の DB への
+        # 書き込みを enqueue が待ち、再生成の API ではイベントループごと止まる。
+        return self._message_generations.get(message_id, 0)
+
+    def _register_abort_event(
+        self, message_id: str, generation: int, abort_event: threading.Event,
+    ) -> None:
+        self._ensure_preempt_state()
+        with self._state_lock:
+            if generation < self._message_generations.get(message_id, 0):
+                abort_event.set()
+                return
+            self._message_abort_events[message_id] = abort_event
+
+    def _unregister_abort_event(
+        self, message_id: Optional[str], abort_event: threading.Event,
+    ) -> None:
+        if not message_id:
+            return
+        self._ensure_preempt_state()
+        with self._state_lock:
+            if self._message_abort_events.get(message_id) is abort_event:
+                self._message_abort_events.pop(message_id, None)
+
+    def _consume_preempt_flag(self, message_id: Optional[str], generation: int) -> bool:
+        if not message_id:
+            return False
+        self._ensure_preempt_state()
+        with self._state_lock:
+            target = self._preempt_next_gen.get(message_id)
+            if target is not None and generation >= target:
+                self._preempt_next_gen.pop(message_id, None)
+                return True
+            return False
+
+    def _clear_preempt_state(
+        self, message_id: Optional[str], generation: Optional[int] = None,
+    ) -> None:
+        if not message_id:
+            return
+        self._ensure_preempt_state()
+        with self._state_lock:
+            target = self._preempt_next_gen.get(message_id)
+            if target is not None and (generation is None or generation >= target):
+                self._preempt_next_gen.pop(message_id, None)
+
+    def reset_message_stream(
+        self,
+        message_id: str,
+        pulse_id: Optional[str] = None,
+        reason: str = "phase_final_answer",
+    ) -> int:
+        """Abort in-flight/queued commentary TTS for ``message_id`` and advance generation.
+
+        Called from the ``speak_hook`` thread. Never touches ``sd_stream`` or
+        ``audio_stream`` directly: signals ``abort_event`` immediately for fast
+        wakeup, emits ``audio_preempt``, and enqueues ``_ResetJob`` so all
+        teardown happens exclusively on the single worker thread.
+        """
+        if not message_id:
+            return 0
+        self._ensure_preempt_state()
+        self.start()
+        with self._state_lock:
+            new_gen = self._message_generations.get(message_id, 0) + 1
+            self._message_generations[message_id] = new_gen
+            self._preempt_next_gen[message_id] = new_gen
+            active_abort = self._message_abort_events.get(message_id)
+            if active_abort is not None:
+                active_abort.set()
+        _notify_audio_preempt(message_id, pulse_id=pulse_id, reason=reason)
+        self._queue.put(
+            _ResetJob(message_id=message_id, pulse_id=pulse_id, generation=new_gen)
+        )
+        return new_gen
+
+    def _process_reset(self, job: _ResetJob) -> None:
+        """打ち切られた声の残りを捨てる (ワーカースレッドで動く)。
+
+        一文が失敗すると ``_MessageState`` は消えるが、先に流した声は配信に残って
+        いる。state の有無によらず配信側も捨てる。次の声の依頼は必ずこの後に並ぶ
+        ので、次の声を捨てることはない。
+        """
+        state = self._message_states.get(job.message_id)
+        if state is not None and state.generation < job.generation:
+            LOGGER.debug(
+                "reset_message_stream: tearing down idle state msg=%s state_gen=%d reset_gen=%d",
+                job.message_id, state.generation, job.generation,
+            )
+            self._teardown_message_state(state, job.message_id, preempted=True)
+        audio_stream.discard_stream(job.message_id, only_closed=True)
+        audio_stream.rewind_pcm_stream(job.message_id)
 
     def _load_config(self) -> Dict[str, Any]:
         if self._config_loaded:
@@ -633,14 +810,26 @@ class _TTSWorker:
         audio: np.ndarray,
         sample_rate: int,
         output_device: Optional[int] = None,
+        abort_event: Optional[threading.Event] = None,
     ) -> None:
+        if abort_event is not None and abort_event.is_set():
+            return
         try:
             import sounddevice as sd  # type: ignore
         except ImportError:
             LOGGER.warning("sounddevice not installed; skipping playback.")
             return
         try:
-            sd.play(audio, sample_rate, device=output_device, blocking=True)
+            if abort_event is None:
+                sd.play(audio, sample_rate, device=output_device, blocking=True)
+                return
+            sd.play(audio, sample_rate, device=output_device, blocking=False)
+            try:
+                stream = sd.get_stream()
+                while stream.active and not abort_event.wait(timeout=0.05):
+                    pass
+            finally:
+                sd.stop()
         except Exception as exc:
             LOGGER.error("sounddevice playback failed: %s", exc)
 
@@ -648,6 +837,18 @@ class _TTSWorker:
     def _to_int16_bytes(audio_np: np.ndarray) -> bytes:
         clipped = np.clip(audio_np, -1.0, 1.0)
         return (clipped * 32767.0).astype(np.int16).tobytes()
+
+    @staticmethod
+    def _write_to_speaker(state: _MessageState, audio_np: np.ndarray) -> bool:
+        """サーバーのスピーカーへ書き込む。途中で打ち切られたら False。"""
+        step = max(1, int((state.sample_rate or 1) * _SPEAKER_WRITE_SECONDS))
+        for start in range(0, len(audio_np), step):
+            if state.abort_event.is_set():
+                return False
+            state.sd_stream.write(
+                audio_np[start:start + step].astype(np.float32, copy=False)
+            )
+        return not state.abort_event.is_set()
 
     def _play_streaming(
         self,
@@ -663,6 +864,7 @@ class _TTSWorker:
         pulse_id: Optional[str] = None,
         sub_seq: Optional[int] = None,
         is_final: bool = True,
+        generation: int = 0,
     ) -> bool:
         """Synthesize and play chunk-by-chunk while saving the full wav.
 
@@ -705,14 +907,27 @@ class _TTSWorker:
         # (= 従来の 「1 sub-text 完結」 と等価動作)。
         if message_id and sub_seq is not None:
             state = self._message_states.get(message_id)
+            if state is not None and state.generation < generation:
+                self._teardown_message_state(state, message_id, preempted=True)
+                state = None
             if state is None:
-                state = _MessageState(message_id=message_id, pulse_id=pulse_id)
+                state = _MessageState(
+                    message_id=message_id,
+                    pulse_id=pulse_id,
+                    generation=generation,
+                )
                 self._message_states[message_id] = state
         else:
             state = _MessageState(
                 message_id=message_id or "",
                 pulse_id=pulse_id,
+                generation=generation,
             )
+        if message_id:
+            self._register_abort_event(message_id, state.generation, state.abort_event)
+            if state.abort_event.is_set():
+                self._teardown_message_state(state, message_id, preempted=True)
+                return True
         if state.t_start is None:
             state.t_start = time.time()
         if state.initial_job_id is None:
@@ -720,10 +935,20 @@ class _TTSWorker:
         # この文の声を一片でも流したかを見るため、始める前の断片数を覚える
         collected_before = len(state.collected)
 
+        stream_gen = None
+        aborted = False
         try:
-            for chunk in engine.synthesize_stream(
-                text=text, ref_audio=ref_audio, ref_text=ref_text, params=params,
-            ):
+            stream_gen = iter_interruptible(
+                engine,
+                lambda: engine.synthesize_stream(
+                    text=text, ref_audio=ref_audio, ref_text=ref_text, params=params,
+                ),
+                state.abort_event,
+            )
+            for chunk in stream_gen:
+                if state.abort_event.is_set():
+                    aborted = True
+                    break
                 audio_np = chunk.audio
                 if audio_np.ndim > 1:
                     audio_np = audio_np.reshape(-1)
@@ -744,20 +969,33 @@ class _TTSWorker:
                         )
                         state.sd_stream.start()
                     if message_id:
-                        audio_stream.open_stream(message_id, state.sample_rate)
+                        audio_stream.open_stream(
+                            message_id, state.sample_rate, version=state.initial_job_id,
+                        )
                         # PCM 経路も並行で open (Stack-chan 等の物理 vessel が
                         # MP3 decode を省いて直接 playRaw に流すための経路)
                         audio_stream.open_pcm_stream(
                             message_id, state.sample_rate, channels=1,
                         )
                         state.audio_stream_opened = True
+                        preempt_flag = self._consume_preempt_flag(
+                            message_id, state.generation,
+                        )
                         # ストリーム開始直後に audio_ready を発火する。Route Handler
                         # 側で /stream エンドポイントは arrayBuffer バッファ展開を
                         # スキップして素通しするようになったため、クライアントは
                         # ここからチャンクを progressive に受け取って早期再生できる。
-                        _notify_stream_ready(
-                            message_id, version=state.initial_job_id, pulse_id=pulse_id,
-                        )
+                        if not self._publish_if_current(
+                            message_id, state.generation,
+                            lambda: _notify_stream_ready(
+                                message_id,
+                                version=state.initial_job_id,
+                                pulse_id=pulse_id,
+                                preempt=preempt_flag,
+                            ),
+                        ):
+                            aborted = True
+                            break
                     state.first_chunk_at = time.time()
                     LOGGER.debug(
                         "TTS first chunk ready after %.2fs (job=%s, msg=%s, sub=%s)",
@@ -795,16 +1033,23 @@ class _TTSWorker:
                         sleep_seconds = lead_seconds - _FLOW_LEAD_LOW_SECONDS
                         LOGGER.debug(
                             "flow control: lead=%.2fs > %.1fs, "
-                            "sleep %.2fs to bring back to %.1fs "
+                            "wait %.2fs to bring back to %.1fs "
                             "(job=%s, msg=%s, sub=%s)",
                             lead_seconds, _FLOW_LEAD_HIGH_SECONDS,
                             sleep_seconds, _FLOW_LEAD_LOW_SECONDS,
                             job_id, message_id, sub_seq,
                         )
-                        time.sleep(sleep_seconds)
+                        if state.abort_event.wait(timeout=sleep_seconds):
+                            aborted = True
+                            break
 
-                if state.sd_stream is not None:
-                    state.sd_stream.write(audio_np.astype(np.float32, copy=False))
+                if state.abort_event.is_set():
+                    aborted = True
+                    break
+
+                if state.sd_stream is not None and not self._write_to_speaker(state, audio_np):
+                    aborted = True
+                    break
                 if state.audio_stream_opened:
                     pcm_bytes = self._to_int16_bytes(audio_np)
                     audio_stream.push_chunk(message_id, pcm_bytes)
@@ -812,28 +1057,45 @@ class _TTSWorker:
                     audio_stream.push_pcm_chunk(message_id, pcm_bytes)
                 state.collected.append(audio_np)
         except Exception as exc:
-            LOGGER.error(
-                "Streaming synthesis/playback failed: %s (msg=%s, sub=%s)",
-                exc, message_id, sub_seq,
+            if state.abort_event.is_set():
+                aborted = True
+            else:
+                LOGGER.error(
+                    "Streaming synthesis/playback failed: %s (msg=%s, sub=%s)",
+                    exc, message_id, sub_seq,
+                )
+                if len(state.collected) == collected_before:
+                    self._teardown_message_state(state, message_id)
+                    if _is_refused_request(exc):
+                        # 合成先がこのリクエストそのものを断った (402 の有料プラン
+                        # 限定の声、401 の鍵の誤り、422 の Voice ID の誤りなど)。
+                        # 一括合成も同じリクエストを送るだけなので、作り直さない。
+                        raise _RequestRefused(exc) from exc
+                    # まだ一片も流していない: 呼び出し側が一括合成で作り直す
+                    return False
+                # この文の前半はもう鳴っている。一文丸ごと作り直すと前半がもう一度
+                # 鳴るので作り直さず、流した分で文を終えて、吹き出しの続き (次の文・
+                # 完成 WAV の保存) は普段どおり進める。外部サーバーとの接続が途中で
+                # 切れたときに起きやすい。
+                LOGGER.warning(
+                    "Keeping the partial audio already played instead of re-synthesizing "
+                    "the whole sentence (msg=%s, sub=%s)",
+                    message_id, sub_seq,
+                )
+        finally:
+            if stream_gen is not None:
+                # 途中で抜けたときは合成をここで手放す (後片づけは待たない)
+                stream_gen.close()
+
+        if aborted or state.abort_event.is_set():
+            LOGGER.debug(
+                "Streaming synthesis preempted/aborted: job=%s msg=%s gen=%d",
+                job_id, message_id, state.generation,
             )
-            if len(state.collected) == collected_before:
-                self._teardown_message_state(state, message_id)
-                if _is_refused_request(exc):
-                    # 合成先がこのリクエストそのものを断った (402 の有料プラン
-                    # 限定の声、401 の鍵の誤り、422 の Voice ID の誤りなど)。
-                    # 一括合成も同じリクエストを送るだけなので、作り直さない。
-                    raise _RequestRefused(exc) from exc
-                # まだ一片も流していない: 呼び出し側が一括合成で作り直す
-                return False
-            # この文の前半はもう鳴っている。一文丸ごと作り直すと前半がもう一度
-            # 鳴るので作り直さず、流した分で文を終えて、吹き出しの続き (次の文・
-            # 完成 WAV の保存) は普段どおり進める。外部サーバーとの接続が途中で
-            # 切れたときに起きやすい。
-            LOGGER.warning(
-                "Keeping the partial audio already played instead of re-synthesizing "
-                "the whole sentence (msg=%s, sub=%s)",
-                message_id, sub_seq,
-            )
+            self._teardown_message_state(state, message_id, preempted=True)
+            # Return True so _process does NOT fall back to non-streaming synthesis
+            # and does NOT emit notify_no_audio (final_answer follows in next gen).
+            return True
 
         # is_final=False (= 中間 sub-text) の場合は ここで return。 stream は
         # 開いたまま、 collected は累積したまま、 次の sub-text の
@@ -851,26 +1113,44 @@ class _TTSWorker:
         return self._finalize_message_state(state, message_id, pulse_id)
 
     def _teardown_message_state(
-        self, state: _MessageState, message_id: Optional[str]
+        self, state: _MessageState, message_id: Optional[str], preempted: bool = False,
     ) -> None:
-        """例外発生時に state を完全 close + drop してリソースリークを防ぐ。
+        """例外発生時・打ち切り時に state を完全 close + drop してリソースリークを防ぐ。
 
         is_final 待たずに発火するので、 audio_stream は 「合成が途中で死んだ」
         状態で close される (= subscriber 側は突然 stream 終わる)。
+
+        ``preempted=True`` (同じ message_id の次の声に置き換わる) のときだけ扱いが
+        違う。画面は新しい URL を知らせられて繋ぎ直すので、MP3 の配信は閉じて
+        消し、遅れて来た古い URL の取得を 404 にする。物理ボディ (StackChan) は
+        一つの message_id を一度しか購読せず、閉じると次の声が届かないので、PCM の
+        配信は開いたまま、まだ渡していない音だけ捨てる。
+
+        PCM の配信はここでは閉じない。この一文が失敗しても続きの文が同じ配信に
+        流れる。発話が終わったら ``_process`` が閉じる。
         """
         if state.sd_stream is not None:
             try:
-                state.sd_stream.stop()
+                # abort() は書き込み済みの音を鳴らしきらずに止める
+                if preempted:
+                    state.sd_stream.abort()
+                else:
+                    state.sd_stream.stop()
                 state.sd_stream.close()
             except Exception:
                 pass
             state.sd_stream = None
         if state.audio_stream_opened and message_id:
             audio_stream.close_stream(message_id)
-            audio_stream.close_pcm_stream(message_id)
+            if preempted:
+                audio_stream.discard_stream(message_id)
+                audio_stream.rewind_pcm_stream(message_id)
             state.audio_stream_opened = False
         if message_id and state.message_id == message_id:
-            self._message_states.pop(message_id, None)
+            if self._message_states.get(message_id) is state:
+                self._message_states.pop(message_id, None)
+        state.collected.clear()
+        self._unregister_abort_event(message_id, state.abort_event)
 
     def _finalize_message_state(
         self,
@@ -890,7 +1170,8 @@ class _TTSWorker:
                 pass
             state.sd_stream = None
 
-        # audio_stream registry を閉じる
+        # audio_stream registry を閉じる (正常完了時は後追い購読者向けに閉じた
+        # コンテキストを残し、蓄積フレーム + _SENTINEL を再生できるようにする)
         if state.audio_stream_opened and message_id:
             audio_stream.close_stream(message_id)
             audio_stream.close_pcm_stream(message_id)
@@ -898,7 +1179,10 @@ class _TTSWorker:
 
         # state を dict から外す (= 同 message_id の次の発話用に空ける)
         if message_id:
-            self._message_states.pop(message_id, None)
+            if self._message_states.get(message_id) is state:
+                self._message_states.pop(message_id, None)
+        self._unregister_abort_event(message_id, state.abort_event)
+        self._clear_preempt_state(message_id, state.generation)
 
         if not state.collected or state.sample_rate is None:
             LOGGER.warning(
@@ -929,11 +1213,14 @@ class _TTSWorker:
             # ストリーミング経路は stream_ready で audio_ready 発火済み。
             # ここでは完成 wav の metadata を確定させ、別イベント名で通知して
             # auto_play_tts の二重発火を避けつつフロントの addonMetadata を更新する。
-            _notify_audio_ready(
-                message_id, wav_path,
-                event_name="audio_completed",
-                version=state.initial_job_id,
-                pulse_id=pulse_id,
+            self._publish_if_current(
+                message_id, state.generation,
+                lambda: _notify_audio_ready(
+                    message_id, wav_path,
+                    event_name="audio_completed",
+                    version=state.initial_job_id,
+                    pulse_id=pulse_id,
+                ),
             )
         except Exception as exc:
             LOGGER.warning("Failed to save streamed wav: %s (msg=%s)", exc, message_id)
@@ -1047,12 +1334,13 @@ class _TTSWorker:
                 # 読み方の辞書で消える区切りも、synthesize_piece の入口の
                 # NothingToVoice と同じく、もともと声の無い区切りとして扱う
                 raise NothingToVoice("no voiceable text in this piece")
-            result = setup.engine.synthesize(
-                text=tts_text,
-                ref_audio=setup.ref_audio,
-                ref_text=setup.ref_text,
-                params=setup.params,
-            )
+            with exclusive_use(setup.engine):
+                result = setup.engine.synthesize(
+                    text=tts_text,
+                    ref_audio=setup.ref_audio,
+                    ref_text=setup.ref_text,
+                    params=setup.params,
+                )
             audio = _mono_float32(result.audio)
             if audio.size == 0:
                 raise RuntimeError("synthesis produced no audio")
@@ -1096,12 +1384,13 @@ class _TTSWorker:
                 tts_text = prepared
             if not tts_text.strip():
                 raise NothingToVoice("no voiceable text")
-            result = setup.engine.synthesize(
-                text=tts_text,
-                ref_audio=setup.ref_audio,
-                ref_text=setup.ref_text,
-                params=setup.params,
-            )
+            with exclusive_use(setup.engine):
+                result = setup.engine.synthesize(
+                    text=tts_text,
+                    ref_audio=setup.ref_audio,
+                    ref_text=setup.ref_text,
+                    params=setup.params,
+                )
             audio = _mono_float32(result.audio)
             if audio.size == 0:
                 raise RuntimeError("synthesis produced no audio")
@@ -1128,6 +1417,45 @@ class _TTSWorker:
         )
 
     def _process(self, job: _Job) -> None:
+        # Stale-generation job skipped immediately (superseded by reset_message_stream).
+        if job.message_id and job.generation < self._current_generation(job.message_id):
+            LOGGER.debug(
+                "Skipping stale TTS job=%s msg=%s gen=%d current=%d",
+                job.job_id, job.message_id, job.generation,
+                self._current_generation(job.message_id),
+            )
+            return
+
+        # Defense in depth: tear down any idle older-generation state on this worker thread.
+        if job.message_id:
+            existing_state = self._message_states.get(job.message_id)
+            if existing_state is not None and existing_state.generation < job.generation:
+                self._teardown_message_state(existing_state, job.message_id, preempted=True)
+
+        try:
+            self._process_current(job)
+        finally:
+            # 発話が終わった。声が一度も流れなかった・途中で失敗した・打ち切りの後に
+            # 続きが来なかった回でも PCM の配信を閉じて、待っている物理ボディを
+            # 解放する。打ち切られた回は、次の世代がここで閉じる。
+            if (
+                job.message_id
+                and job.is_final
+                and job.generation >= self._current_generation(job.message_id)
+                and job.message_id not in self._message_states
+            ):
+                audio_stream.close_pcm_stream(job.message_id)
+
+    def _notify_no_audio(self, job: _Job, reason: str) -> None:
+        """「この吹き出しに音声は無い」を、打ち切られた声の分は出さずに知らせる。"""
+        self._publish_if_current(
+            job.message_id, job.generation,
+            lambda: notify_no_audio(job.message_id, reason, pulse_id=job.pulse_id),
+        )
+
+    def _process_current(self, job: _Job) -> None:
+        """打ち切られていない一件を合成して流す (``_process`` から呼ぶ)。"""
+
         # Pipeline Streaming finalize-only signal: text="" + is_final=True
         # の job は 「合成は不要、 既存 _MessageState を閉じて wav 保存だけ」
         # という SAIVerse 本体側の依頼。 既存 state があれば finalize する。
@@ -1143,10 +1471,10 @@ class _TTSWorker:
                     "telling the UI this bubble has no audio",
                     job.message_id,
                 )
-                notify_no_audio(
-                    job.message_id,
+                self._clear_preempt_state(job.message_id, job.generation)
+                self._notify_no_audio(
+                    job,
                     "no voiceable text was streamed for this message",
-                    pulse_id=job.pulse_id,
                 )
                 return
             self._finalize_message_state(state, job.message_id, job.pulse_id)
@@ -1155,13 +1483,14 @@ class _TTSWorker:
         try:
             setup = self._prepare_synthesis(job.persona_id)
         except VoiceUnavailable:
-            notify_no_audio(job.message_id, "no voice profile", pulse_id=job.pulse_id)
+            self._clear_preempt_state(job.message_id, job.generation)
+            self._notify_no_audio(job, "no voice profile")
             return
         except _EngineInitError as exc:
-            notify_no_audio(
-                job.message_id,
+            self._clear_preempt_state(job.message_id, job.generation)
+            self._notify_no_audio(
+                job,
                 f"engine '{exc.engine_name}' failed to initialize: {exc.cause}",
-                pulse_id=job.pulse_id,
             )
             return
         profile = setup.profile
@@ -1208,6 +1537,7 @@ class _TTSWorker:
                     pulse_id=job.pulse_id,
                     sub_seq=job.sub_seq,
                     is_final=job.is_final,
+                    generation=job.generation,
                 )
             except _RequestRefused as refused:
                 LOGGER.error(
@@ -1215,50 +1545,87 @@ class _TTSWorker:
                     "non-streaming synthesis: %s",
                     engine_name, refused.cause,
                 )
-                notify_no_audio(
-                    job.message_id,
+                self._clear_preempt_state(job.message_id, job.generation)
+                self._notify_no_audio(
+                    job,
                     f"synthesis refused (engine={engine_name}): {refused.cause}",
-                    pulse_id=job.pulse_id,
                 )
                 return
             if ok:
                 return
             LOGGER.info("Streaming failed; falling back to non-streaming synthesis.")
 
-        try:
-            result = engine.synthesize(
-                text=tts_text,
-                ref_audio=ref_audio,
-                ref_text=ref_text,
-                params=synthesis_params,
-            )
-        except Exception as exc:
-            LOGGER.error("TTS synthesis failed (engine=%s): %s", engine_name, exc)
-            # 導入時に選ばなかったエンジンを指定したときもここに来る (専用環境が
-            # 無く、子プロセス側の _prepare_sys_path が失敗する)。待ち表示を
-            # 回し続けない。
-            notify_no_audio(
-                job.message_id,
-                f"synthesis failed (engine={engine_name}): {exc}",
-                pulse_id=job.pulse_id,
-            )
+        if job.message_id and job.generation < self._current_generation(job.message_id):
             return
 
-        wav_path: Optional[Path] = None
+        non_stream_abort = threading.Event()
+        if job.message_id:
+            self._register_abort_event(job.message_id, job.generation, non_stream_abort)
+            if non_stream_abort.is_set():
+                self._unregister_abort_event(job.message_id, non_stream_abort)
+                return
         try:
-            wav_path = self._save_wav(result.audio, result.sample_rate, job.job_id)
-            LOGGER.debug("TTS wav saved: %s (%d ms)", wav_path, result.duration_ms)
-        except Exception as exc:
-            LOGGER.warning("Failed to save wav: %s", exc)
+            try:
+                result = call_interruptible(
+                    engine,
+                    lambda: engine.synthesize(
+                        text=tts_text,
+                        ref_audio=ref_audio,
+                        ref_text=ref_text,
+                        params=synthesis_params,
+                    ),
+                    non_stream_abort,
+                )
+            except Exception as exc:
+                if non_stream_abort.is_set():
+                    return
+                LOGGER.error("TTS synthesis failed (engine=%s): %s", engine_name, exc)
+                # 導入時に選ばなかったエンジンを指定したときもここに来る (専用環境が
+                # 無く、子プロセス側の _prepare_sys_path が失敗する)。待ち表示を
+                # 回し続けない。
+                self._clear_preempt_state(job.message_id, job.generation)
+                self._notify_no_audio(
+                    job,
+                    f"synthesis failed (engine={engine_name}): {exc}",
+                )
+                return
 
-        if wav_path is not None:
-            _notify_audio_ready(
-                job.message_id, wav_path, version=job.job_id,
-                pulse_id=job.pulse_id,
-            )
+            if non_stream_abort.is_set():
+                LOGGER.debug(
+                    "Discarding stale non-streaming TTS result: job=%s msg=%s gen=%d",
+                    job.job_id, job.message_id, job.generation,
+                )
+                return
 
-        if server_side_playback:
-            self._play(result.audio, result.sample_rate, output_device=resolved_device)
+            wav_path: Optional[Path] = None
+            try:
+                wav_path = self._save_wav(result.audio, result.sample_rate, job.job_id)
+                LOGGER.debug("TTS wav saved: %s (%d ms)", wav_path, result.duration_ms)
+            except Exception as exc:
+                LOGGER.warning("Failed to save wav: %s", exc)
+
+            preempt_flag = self._consume_preempt_flag(job.message_id, job.generation)
+            self._clear_preempt_state(job.message_id, job.generation)
+            if wav_path is not None and not self._publish_if_current(
+                job.message_id, job.generation,
+                lambda: _notify_audio_ready(
+                    job.message_id, wav_path, version=job.job_id,
+                    pulse_id=job.pulse_id,
+                    preempt=preempt_flag,
+                ),
+            ):
+                return  # 保存している間に打ち切られた
+
+            if server_side_playback:
+                self._play(
+                    result.audio,
+                    result.sample_rate,
+                    output_device=resolved_device,
+                    abort_event=non_stream_abort if job.message_id else None,
+                )
+        finally:
+            if job.message_id:
+                self._unregister_abort_event(job.message_id, non_stream_abort)
 
     def _run(self) -> None:
         last_gc = 0.0
@@ -1274,7 +1641,9 @@ class _TTSWorker:
             if job is None:
                 break
             try:
-                if isinstance(job, _PieceJob):
+                if isinstance(job, _ResetJob):
+                    self._process_reset(job)
+                elif isinstance(job, _PieceJob):
                     self._process_piece(job)
                 elif isinstance(job, _DirectJob):
                     self._process_direct(job)
@@ -1311,9 +1680,10 @@ class _TTSWorker:
         # 取得する。再生成 API のように context を持たない呼び出しは引数で
         # 明示的に渡せるようにする。
         captured_msg_id = message_id or _get_active_message_id()
+        gen = self._current_generation(captured_msg_id)
         LOGGER.debug(
-            "enqueue: job=%s persona=%s message_id=%s pulse_id=%s sub_seq=%s is_final=%s",
-            job_id, persona_id, captured_msg_id, pulse_id, sub_seq, is_final,
+            "enqueue: job=%s persona=%s message_id=%s pulse_id=%s sub_seq=%s is_final=%s gen=%d",
+            job_id, persona_id, captured_msg_id, pulse_id, sub_seq, is_final, gen,
         )
         self._queue.put(
             _Job(
@@ -1324,6 +1694,7 @@ class _TTSWorker:
                 pulse_id=pulse_id,
                 sub_seq=sub_seq,
                 is_final=is_final,
+                generation=gen,
             )
         )
         return job_id
@@ -1374,6 +1745,15 @@ def enqueue_tts(
         message_id=message_id, pulse_id=pulse_id,
         sub_seq=sub_seq, is_final=is_final,
     )
+
+
+def reset_tts_stream(
+    message_id: str,
+    pulse_id: Optional[str] = None,
+    reason: str = "phase_final_answer",
+) -> int:
+    """Abort in-flight / queued commentary TTS for ``message_id`` and start a fresh generation."""
+    return _worker.reset_message_stream(message_id, pulse_id=pulse_id, reason=reason)
 
 
 # ---------------------------------------------------------------------------

@@ -357,6 +357,13 @@
                 "requires_active_tab": true,
                 "requires_enabled_param": "client_side_playback",
                 "on_failure_endpoint": "client_action_failed"
+            },
+            {
+                "id": "stop_tts_on_preempt",
+                "event": "audio_preempt",
+                "action": "stop_audio",
+                "requires_active_tab": false,
+                "requires_enabled_param": "client_side_playback"
             }
         ]
     }

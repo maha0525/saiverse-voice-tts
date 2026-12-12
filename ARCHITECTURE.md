@@ -142,6 +142,21 @@ stream.stop(); stream.close()
 
 **失敗時の自動フォールバック**: ストリーミングが例外で失敗したら `_play_streaming()` が False を返し、`_process()` が通常の `engine.synthesize()` + `sd.play()` にフォールバック。
 
+#### 途中経過から最終回答への切り替え(`reset_message_stream()`)
+
+本体が途中経過(`commentary`)に続けて最終回答(`final_answer`)を送ってくる応答では、
+最終回答が始まった時点で `speak_hook` が `reset_message_stream()` を呼ぶ。
+
+- 呼んだスレッドがするのは、世代を一つ進める・合成と再生の待ちを起こす・画面へ
+  `audio_preempt` を送る・片づけの依頼をキューに積む、の四つだけ。スピーカーと配信の
+  片づけはワーカースレッドがする
+- 古い世代の依頼は合成せずに飛ばす。古い声の `audio_ready` が `audio_preempt` の後に
+  出ないよう、世代の確認と送信は同じロックの中で行う(`_publish_if_current()`)
+- MP3 の配信は閉じて消し、最終回答は新しい URL(`?v=`)で始める。PCM の配信は開いたまま
+  中身だけ捨てる — StackChan は一つの message_id を一度しか購読しないので、閉じると
+  最終回答が届かない。StackChan アドオンが既に gateway へ送った音は取り消せず、その
+  数秒ぶんは鳴り終わってから切り替わる
+
 ### `tools/speak/engine/`
 
 `TTSEngine` 抽象クラスと具体実装。
@@ -149,8 +164,23 @@ stream.stop(); stream.close()
 #### `base.py`
 - `TTSEngine`: 抽象基底、`synthesize()` 必須、`synthesize_stream()` はデフォルト実装(単一チャンクをラップ)
 - `supports_streaming: bool`: クラスレベルフラグ
+- `concurrent_requests: bool`: 一つのインスタンスを同時に複数の合成で使ってよいか(既定は False)
 - `SynthesisResult`: 一括合成の結果(audio, sample_rate, duration_ms)
 - `SynthesisChunk`: ストリーミング単位(audio, sample_rate)
+
+#### `interruptible.py`
+
+再生ワーカーは、エンジンを直接ではなくここを通して呼ぶ。合成を別スレッドで回し、
+打ち切られたらワーカーだけがすぐに抜ける。残された合成は、エンジンが次に制御を
+返したところで後片づけ(接続を閉じる・子プロセスの残りの応答を読み捨てる)をして終わる。
+
+**設計判断**: 打ち切りは全エンジン共通のここ一か所で扱い、各エンジンには持たせない。
+エンジンの中の待ち(接続・応答ヘッダ・次のデータ・プロファイルの確認など)を一つずつ
+中断できるようにすると、エンジンや待ちが増えるたびに漏れる。
+
+次の合成がいつ始まるかはエンジンによる。`concurrent_requests = True` のクラウドの
+エンジンはすぐ始まる。ローカルの子プロセスと外部 GPT-SoVITS サーバーはモデルが一つ
+なので、途中だった一文の合成が片づくのを待ってから始まる(古い声はその前に止まっている)。
 
 #### `remote_gpt_sovits.py`
 

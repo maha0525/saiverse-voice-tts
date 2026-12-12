@@ -32,7 +32,7 @@ from __future__ import annotations
 import logging
 import threading
 from dataclasses import dataclass, field
-from queue import Queue
+from queue import Empty, Queue
 from typing import Any, Dict, List, Optional
 
 LOGGER = logging.getLogger(__name__)
@@ -45,6 +45,12 @@ class _StreamContext:
     """Per-stream state: encoder + accumulated frames + live consumer queues."""
     encoder: Optional[Any]  # lameenc.Encoder instance (or None if unavailable)
     sample_rate: int
+    # Optional stream version (e.g. initial_job_id). When both stream and
+    # subscriber specify a version, mismatches are rejected so a late `?v=OLD`
+    # fetch never attaches to a newly reopened final_answer stream.
+    version: Optional[str] = None
+    # Serializes C-extension lameenc.Encoder encode() / flush() calls.
+    encode_lock: threading.Lock = field(default_factory=threading.Lock)
     # すべての MP3 frame を溜めておき、late-joining consumer に先頭から配れる
     # ようにする。メモリ使用量は 1 発話あたり数百KB 程度なので許容。
     frames: List[bytes] = field(default_factory=list)
@@ -102,44 +108,66 @@ def _make_encoder(sample_rate: int) -> Optional[Any]:
     return enc
 
 
-def open_stream(message_id: str, sample_rate: int) -> None:
+def open_stream(
+    message_id: str, sample_rate: int, version: Optional[str] = None
+) -> None:
     """Allocate a new broadcast stream for ``message_id``.
 
     If a placeholder context already exists (created by an early
-    ``subscribe()`` call before this ``open_stream()`` arrived), reuse it:
-    fill in the encoder/sample_rate and preserve any consumers that
-    subscribed before this point. Otherwise allocate a fresh context as
-    before.
+    ``subscribe()`` call before this ``open_stream()`` arrived) with a
+    compatible version, reuse it: fill in the encoder/sample_rate and preserve
+    any consumers that subscribed before this point. Otherwise allocate a fresh
+    context.
 
-    Reuse only applies to not-yet-closed contexts. A closed stream context
-    is replaced (the message_id can be re-opened from scratch).
-
-    This subscribe-before-open support lets late publishers (e.g. TTS
-    synthesis that hasn't started yet) be matched deterministically with
-    early subscribers, removing the need for callers to poll.
+    Reuse only applies to not-yet-closed placeholders whose version matches (or
+    either side omitted version). A closed or different-version stream context
+    is replaced cleanly.
     """
     if not message_id:
         return
     encoder = _make_encoder(sample_rate)
+    stale_consumers: List["Queue[Optional[bytes]]"] = []
     with _STREAMS_LOCK:
         existing = _STREAMS.get(str(message_id))
-        if existing is not None and not existing.closed:
+        version_compatible = (
+            existing is not None
+            and (
+                existing.version is None
+                or version is None
+                or existing.version == version
+            )
+        )
+        if (
+            existing is not None
+            and not existing.closed
+            and existing.sample_rate == 0
+            and existing.encoder is None
+            and version_compatible
+        ):
             # Reuse placeholder created by subscribe-before-open: fill in
-            # encoder/sample_rate while preserving pre-registered consumers
-            # and frames (frames should be empty at this point).
+            # encoder/sample_rate/version while preserving pre-registered consumers.
             existing.encoder = encoder
             existing.sample_rate = sample_rate
+            if version is not None:
+                existing.version = version
             LOGGER.debug(
                 "audio_stream open (reuse placeholder): message_id=%s sr=%d "
-                "consumers=%d",
-                message_id, sample_rate, len(existing.consumers),
+                "version=%s consumers=%d",
+                message_id, sample_rate, version, len(existing.consumers),
             )
             return
-        ctx = _StreamContext(encoder=encoder, sample_rate=sample_rate)
+        if existing is not None and not existing.closed:
+            # Replacing an unclosed prior/mismatched context: close it and
+            # collect its consumers so waiting HTTP generators exit cleanly.
+            existing.closed = True
+            stale_consumers = list(existing.consumers)
+        ctx = _StreamContext(encoder=encoder, sample_rate=sample_rate, version=version)
         _STREAMS[str(message_id)] = ctx
+    for q in stale_consumers:
+        q.put(_SENTINEL)
     LOGGER.debug(
-        "audio_stream open: message_id=%s sr=%d encoder=%s",
-        message_id, sample_rate, "lameenc" if encoder is not None else "none",
+        "audio_stream open: message_id=%s sr=%d version=%s encoder=%s",
+        message_id, sample_rate, version, "lameenc" if encoder is not None else "none",
     )
 
 
@@ -155,20 +183,25 @@ def push_chunk(message_id: str, pcm_bytes: bytes) -> None:
         ctx = _STREAMS.get(str(message_id))
     if ctx is None:
         return
-    if ctx.encoder is None:
-        # No encoder — treat input as already-encoded bytes (pass-through).
-        frame = pcm_bytes
-    else:
-        try:
-            mp3_frames = ctx.encoder.encode(pcm_bytes)
-        except Exception as exc:
-            LOGGER.warning("MP3 encode error for msg=%s: %s", message_id, exc)
+    with ctx.encode_lock:
+        if ctx.closed:
             return
-        if not mp3_frames:
-            return
-        frame = bytes(mp3_frames)
+        if ctx.encoder is None:
+            # No encoder — treat input as already-encoded bytes (pass-through).
+            frame = pcm_bytes
+        else:
+            try:
+                mp3_frames = ctx.encoder.encode(pcm_bytes)
+            except Exception as exc:
+                LOGGER.warning("MP3 encode error for msg=%s: %s", message_id, exc)
+                return
+            if not mp3_frames:
+                return
+            frame = bytes(mp3_frames)
     # 蓄積 + 全 consumer に broadcast
     with _STREAMS_LOCK:
+        if ctx.closed:
+            return
         ctx.frames.append(frame)
         consumers = list(ctx.consumers)
     for q in consumers:
@@ -183,18 +216,21 @@ def close_stream(message_id: str) -> None:
         ctx = _STREAMS.get(str(message_id))
         if ctx is None:
             return
+        if ctx.closed:
+            return
         ctx.closed = True
         consumers = list(ctx.consumers)
-    # flush encoder (synchronous, outside lock)
+    # flush encoder (serialized per context so C extension never races push_chunk)
     final_frame: bytes = b""
-    if ctx.encoder is not None:
-        try:
-            tail = ctx.encoder.flush()
-        except Exception as exc:
-            LOGGER.warning("MP3 flush error for msg=%s: %s", message_id, exc)
-            tail = b""
-        if tail:
-            final_frame = bytes(tail)
+    with ctx.encode_lock:
+        if ctx.encoder is not None:
+            try:
+                tail = ctx.encoder.flush()
+            except Exception as exc:
+                LOGGER.warning("MP3 flush error for msg=%s: %s", message_id, exc)
+                tail = b""
+            if tail:
+                final_frame = bytes(tail)
     with _STREAMS_LOCK:
         if final_frame:
             ctx.frames.append(final_frame)
@@ -206,21 +242,19 @@ def close_stream(message_id: str) -> None:
     LOGGER.debug("audio_stream close: message_id=%s consumers=%d", message_id, len(consumers))
 
 
-def subscribe(message_id: str) -> "Optional[Queue[Optional[bytes]]]":
+def subscribe(
+    message_id: str,
+    version: Optional[str] = None,
+    *,
+    create_placeholder: bool = True,
+) -> "Optional[Queue[Optional[bytes]]]":
     """Subscribe a new consumer. Returns a queue seeded with all frames so far.
 
-    If ``message_id`` is empty (validation failure) returns None.
-
-    If the stream is not yet opened (subscribe-before-open case), creates
-    an empty placeholder context so that a later ``open_stream()`` call
-    can pick it up while preserving this consumer's queue. This allows
-    late publishers (e.g. TTS synthesis that hasn't started yet) to be
-    matched deterministically with early subscribers, removing the need
-    for callers to poll for stream readiness.
-
-    If the stream is already closed, returns a queue pre-populated with
-    all frames + a sentinel, so the consumer can drain completed audio
-    cleanly.
+    If ``version`` is supplied and the active stream carries a different
+    version, returns ``None`` so stale clients cannot consume a reopened stream.
+    When ``create_placeholder`` is ``False`` and no stream context exists (e.g.
+    already discarded during preemption), returns ``None`` instead of creating
+    an empty placeholder that would never receive frames.
     """
     if not message_id:
         return None
@@ -228,16 +262,28 @@ def subscribe(message_id: str) -> "Optional[Queue[Optional[bytes]]]":
     with _STREAMS_LOCK:
         ctx = _STREAMS.get(str(message_id))
         if ctx is None:
+            if not create_placeholder:
+                LOGGER.debug(
+                    "audio_stream subscribe rejected missing stream: msg=%s version=%s",
+                    message_id, version,
+                )
+                return None
             # subscribe-before-open: create empty placeholder context so the
             # consumer queue is registered and ready when open_stream()
             # arrives. encoder/sample_rate will be filled by open_stream().
-            ctx = _StreamContext(encoder=None, sample_rate=0)
+            ctx = _StreamContext(encoder=None, sample_rate=0, version=version)
             _STREAMS[str(message_id)] = ctx
             LOGGER.debug(
-                "audio_stream subscribe (before-open): message_id=%s "
+                "audio_stream subscribe (before-open): message_id=%s version=%s "
                 "(placeholder ctx created)",
-                message_id,
+                message_id, version,
             )
+        elif version is not None and ctx.version is not None and ctx.version != version:
+            LOGGER.debug(
+                "audio_stream subscribe rejected version mismatch: msg=%s want=%s have=%s",
+                message_id, version, ctx.version,
+            )
+            return None
         # Replay already-emitted frames
         for frame in ctx.frames:
             q.put(frame)
@@ -248,28 +294,39 @@ def subscribe(message_id: str) -> "Optional[Queue[Optional[bytes]]]":
     return q
 
 
-def has_stream(message_id: str) -> bool:
+def has_stream(message_id: str, version: Optional[str] = None) -> bool:
     """Return True if a stream context exists (open or closed) for ``message_id``.
 
-    Used by the /stream endpoint to decide between 404 vs streaming response
-    before starting the HTTP body (to avoid mid-response aborts).
+    When ``version`` is provided and the stream carries a different version,
+    returns False so the HTTP endpoint replies 404 to stale `?v=OLD` fetches.
     """
     if not message_id:
         return False
     with _STREAMS_LOCK:
-        return str(message_id) in _STREAMS
+        ctx = _STREAMS.get(str(message_id))
+        if ctx is None:
+            return False
+        if version is not None and ctx.version is not None and ctx.version != version:
+            return False
+        return True
 
 
-def discard_stream(message_id: str) -> None:
+def discard_stream(message_id: str, only_closed: bool = False) -> None:
     """Remove a stream context from the registry (after all consumers drained).
 
     Called by the final consumer or by a cleanup task when the stream is no
     longer needed. Kept separate from ``close_stream`` so that late joiners
     can still replay a recently-finished stream.
+
+    ``only_closed=True`` leaves an open stream (including a placeholder whose
+    consumers are still waiting for ``open_stream``) untouched.
     """
     if not message_id:
         return
     with _STREAMS_LOCK:
+        ctx = _STREAMS.get(str(message_id))
+        if ctx is None or (only_closed and not ctx.closed):
+            return
         _STREAMS.pop(str(message_id), None)
 
 
@@ -303,6 +360,7 @@ __all__ = [
     "subscribe_pcm",
     "get_pcm_stream_info",
     "discard_pcm_stream",
+    "rewind_pcm_stream",
 ]
 
 
@@ -358,13 +416,37 @@ def push_pcm_chunk(message_id: str, pcm_bytes: bytes) -> None:
         q.put(pcm_bytes)
 
 
+def rewind_pcm_stream(message_id: str) -> None:
+    """Drop the PCM sent so far but keep the stream and its consumers open.
+
+    For a message whose speech is replaced midway (commentary -> final_answer).
+    Physical vessels subscribe once per message and are not told about a second
+    stream, so closing this one would leave them silent for the replacement.
+    Chunks not yet picked up by a consumer are dropped too.
+    """
+    if not message_id:
+        return
+    with _STREAMS_LOCK:
+        ctx = _PCM_STREAMS.get(str(message_id))
+        if ctx is None or ctx.closed:
+            return
+        ctx.frames.clear()
+        consumers = list(ctx.consumers)
+    for q in consumers:
+        try:
+            while True:
+                q.get_nowait()
+        except Empty:
+            pass
+
+
 def close_pcm_stream(message_id: str) -> None:
     """Mark PCM stream closed and signal all consumers."""
     if not message_id:
         return
     with _STREAMS_LOCK:
         ctx = _PCM_STREAMS.get(str(message_id))
-        if ctx is None:
+        if ctx is None or ctx.closed:
             return
         ctx.closed = True
         consumers = list(ctx.consumers)
