@@ -22,20 +22,13 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional
 
 import httpx
 import numpy as np
 
-from .base import (
-    SynthesisChunk,
-    SynthesisResult,
-    TTSEngine,
-    iter_cancellable_stream,
-    shutdown_httpx_response_socket,
-)
+from .base import SynthesisChunk, SynthesisResult, TTSEngine
 
 LOGGER = logging.getLogger(__name__)
 
@@ -55,6 +48,7 @@ _RETRY_BASE_SLEEP = 1.5  # 秒、429 / 5xx は短いリトライ
 class OpenAITTSEngine(TTSEngine):
     name = "openai_tts"
     supports_streaming = True
+    concurrent_requests = True  # 依頼ごとに独立した HTTP 接続
 
     def __init__(self, engine_config: Dict[str, Any]):
         super().__init__(engine_config)
@@ -126,11 +120,7 @@ class OpenAITTSEngine(TTSEngine):
         return body
 
     def _post_streaming_pcm(
-        self,
-        body: Dict[str, Any],
-        api_key: str,
-        abort_event: Optional[threading.Event] = None,
-        active_response: Optional[Dict[str, Any]] = None,
+        self, body: Dict[str, Any], api_key: str,
     ) -> Iterator[bytes]:
         """OpenAI に POST してチャンクごとに raw PCM bytes を yield。
 
@@ -143,8 +133,6 @@ class OpenAITTSEngine(TTSEngine):
         }
         attempt = 0
         while True:
-            if abort_event is not None and abort_event.is_set():
-                return
             try:
                 with httpx.stream(
                     "POST",
@@ -153,32 +141,18 @@ class OpenAITTSEngine(TTSEngine):
                     headers=headers,
                     timeout=self._timeout,
                 ) as resp:
-                    if active_response is not None:
-                        active_response["resp"] = resp
-                    try:
-                        if abort_event is not None and abort_event.is_set():
-                            return
-                        if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
-                            LOGGER.warning(
-                                "openai_tts: HTTP %d (attempt %d), retrying",
-                                resp.status_code, attempt + 1,
-                            )
-                            attempt += 1
-                            if abort_event is not None:
-                                if abort_event.wait(timeout=_RETRY_BASE_SLEEP * attempt):
-                                    return
-                            else:
-                                time.sleep(_RETRY_BASE_SLEEP * attempt)
-                            continue
-                        resp.raise_for_status()
-                        for chunk in resp.iter_bytes():
-                            if abort_event is not None and abort_event.is_set():
-                                return
-                            if chunk:
-                                yield chunk
-                    finally:
-                        if active_response is not None and active_response.get("resp") is resp:
-                            active_response["resp"] = None
+                    if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
+                        LOGGER.warning(
+                            "openai_tts: HTTP %d (attempt %d), retrying",
+                            resp.status_code, attempt + 1,
+                        )
+                        attempt += 1
+                        time.sleep(_RETRY_BASE_SLEEP * attempt)
+                        continue
+                    resp.raise_for_status()
+                    for chunk in resp.iter_bytes():
+                        if chunk:
+                            yield chunk
                 return
             except httpx.HTTPStatusError as exc:
                 # 4xx (auth / bad request 等) は再試行しない。詳細は body から
@@ -194,19 +168,13 @@ class OpenAITTSEngine(TTSEngine):
                 )
                 raise
             except httpx.HTTPError as exc:
-                if abort_event is not None and abort_event.is_set():
-                    return
                 if attempt < _MAX_RETRIES:
                     LOGGER.warning(
                         "openai_tts: network error %s (attempt %d), retrying",
                         exc, attempt + 1,
                     )
                     attempt += 1
-                    if abort_event is not None:
-                        if abort_event.wait(timeout=_RETRY_BASE_SLEEP * attempt):
-                            return
-                    else:
-                        time.sleep(_RETRY_BASE_SLEEP * attempt)
+                    time.sleep(_RETRY_BASE_SLEEP * attempt)
                     continue
                 LOGGER.error("openai_tts: network error after retry: %s", exc)
                 raise
@@ -225,16 +193,11 @@ class OpenAITTSEngine(TTSEngine):
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
-        abort_event: Optional[threading.Event] = None,
     ) -> SynthesisResult:
         # ストリーミング経路を集約して 1 本にする (シンプル化)。
         chunks: List[np.ndarray] = []
-        for chunk in self.synthesize_stream(
-            text, ref_audio, ref_text, params, abort_event=abort_event,
-        ):
+        for chunk in self.synthesize_stream(text, ref_audio, ref_text, params):
             chunks.append(chunk.audio)
-        if abort_event is not None and abort_event.is_set():
-            return None  # type: ignore[return-value]
         if not chunks:
             audio = np.zeros(0, dtype=np.float32)
         else:
@@ -252,10 +215,7 @@ class OpenAITTSEngine(TTSEngine):
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
-        abort_event: Optional[threading.Event] = None,
     ) -> Iterator[SynthesisChunk]:
-        if abort_event is not None and abort_event.is_set():
-            return
         if ref_audio:
             LOGGER.debug(
                 "openai_tts: ref_audio is ignored (preset voices only)",
@@ -279,27 +239,7 @@ class OpenAITTSEngine(TTSEngine):
         # flush 時に奇数 byte が末尾に来たら次回まで持ち越す。
         buf = bytearray()
         flush_threshold = 4800
-        active_response: Dict[str, Any] = {"resp": None}
-
-        def _make_raw_iter() -> Iterator[bytes]:
-            return self._post_streaming_pcm(
-                body,
-                api_key,
-                abort_event=abort_event,
-                active_response=active_response,
-            )
-
-        def _on_abort() -> None:
-            resp = active_response.get("resp")
-            if resp is not None:
-                shutdown_httpx_response_socket(resp)
-
-        for raw in iter_cancellable_stream(
-            _make_raw_iter,
-            abort_event,
-            on_abort=_on_abort,
-            thread_name="voice-tts-openai-reader",
-        ):
+        for raw in self._post_streaming_pcm(body, api_key):
             buf.extend(raw)
             if len(buf) >= flush_threshold:
                 emit_len = len(buf) - (len(buf) % 2)
@@ -307,8 +247,6 @@ class OpenAITTSEngine(TTSEngine):
                     audio = self._pcm_bytes_to_audio_np(bytes(buf[:emit_len]))
                     del buf[:emit_len]
                     yield SynthesisChunk(audio=audio, sample_rate=_PCM_SAMPLE_RATE)
-        if abort_event is not None and abort_event.is_set():
-            return
         if buf:
             # 最後の残りも 2 byte 境界に揃える (理論上完全な PCM は偶数 byte で
             # 終わるが、接続中断等で奇数バイト残った場合に備えた防御)。

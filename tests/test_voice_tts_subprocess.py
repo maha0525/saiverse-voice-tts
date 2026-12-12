@@ -12,9 +12,9 @@ import os
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -26,6 +26,7 @@ _SPEAK_DIR = _PACK_ROOT / "tools" / "speak"
 
 from tools.speak.engine import subprocess_ipc as ipc  # noqa: E402
 from tools.speak.engine import subprocess_proxy  # noqa: E402
+from tools.speak.engine.interruptible import iter_interruptible  # noqa: E402
 from tools.speak.engine.subprocess_proxy import SubprocessTTSEngine  # noqa: E402
 
 
@@ -57,9 +58,10 @@ while True:
     if text == "HANG":
         time.sleep(30)
         continue
-    if text == "STALL_AFTER_FIRST":
+    if text in ("SLOW", "STALL"):
         write_frame(proto_out, encode_chunk(np.array([77.0], dtype=np.float32), 32000))
-        time.sleep(30)
+        time.sleep(30 if text == "STALL" else 0.5)
+        write_frame(proto_out, encode_chunk(np.array([78.0], dtype=np.float32), 32000))
         write_frame(proto_out, encode_end())
         continue
     if text == "FINAL":
@@ -213,101 +215,71 @@ class SubprocessProxyTests(unittest.TestCase):
         finally:
             eng.close()
 
-    def test_early_stream_close_drains_leftover_frames_before_next_request(self):
-        """途中 close() しても残余フレームを end まで読み捨て、次リクエストに混入しない。"""
+    def _assert_final_only(self, eng):
+        chunks = list(eng.synthesize_stream("FINAL", ref_audio="/x.wav"))
+        self.assertEqual([c.audio.tolist() for c in chunks], [[99.0]])
+
+    def test_stopping_midway_keeps_the_child_and_does_not_leak_into_the_next_request(self):
+        """途中でやめても、残りを読み捨てて同じ子プロセス (モデル) を使い続ける。"""
         eng = SubprocessTTSEngine("gpt_sovits", {})
         try:
-            gen = eng.synthesize_stream("hello", ref_audio="/x.wav")
-            first = next(gen)
-            np.testing.assert_array_almost_equal(first.audio, np.array([0.0], dtype=np.float32))
-            pid_before = eng._proc.pid if eng._proc is not None else None
+            gen = eng.synthesize_stream("SLOW", ref_audio="/x.wav")
+            self.assertEqual(next(gen).audio.tolist(), [77.0])
+            pid = eng._proc.pid
             gen.close()
-            # 正常に end まで読み捨てたので、ウォームな子プロセスがそのまま維持される
-            self.assertIsNotNone(eng._proc)
-            self.assertEqual(eng._proc.pid, pid_before)
-
-            next_chunks = list(eng.synthesize_stream("FINAL", ref_audio="/x.wav"))
-            self.assertEqual(len(next_chunks), 1)
-            np.testing.assert_array_almost_equal(
-                next_chunks[0].audio, np.array([99.0], dtype=np.float32)
-            )
+            self.assertEqual(eng._proc.pid, pid)
+            self._assert_final_only(eng)
+            self.assertEqual(eng._proc.pid, pid)
         finally:
             eng.close()
 
-    def test_early_stream_close_kills_stalled_worker_on_drain_timeout(self):
-        """残余応答がドレイン期限内に終わらなければ子プロセスを落として次回再起動する。"""
-        orig_drain = subprocess_proxy._ABORT_DRAIN_TIMEOUT
-        subprocess_proxy._ABORT_DRAIN_TIMEOUT = 0.3
+    def test_child_that_stops_answering_after_an_early_stop_is_replaced(self):
+        """残りが普段の上限を超えても来なければ、子プロセスを作り直す。"""
         eng = SubprocessTTSEngine("gpt_sovits", {})
         try:
-            gen = eng.synthesize_stream("STALL_AFTER_FIRST", ref_audio="/x.wav")
-            first = next(gen)
-            np.testing.assert_array_almost_equal(first.audio, np.array([77.0], dtype=np.float32))
-            gen.close()
+            gen = eng.synthesize_stream("STALL", ref_audio="/x.wav")
+            next(gen)
+            real_next = eng._next_payload
+            with mock.patch.object(eng, "_next_payload", lambda _timeout: real_next(0.3)):
+                gen.close()
             self.assertIsNone(eng._proc)
-
-            next_chunks = list(eng.synthesize_stream("FINAL", ref_audio="/x.wav"))
-            self.assertEqual(len(next_chunks), 1)
-            np.testing.assert_array_almost_equal(
-                next_chunks[0].audio, np.array([99.0], dtype=np.float32)
-            )
-        finally:
-            subprocess_proxy._ABORT_DRAIN_TIMEOUT = orig_drain
-            eng.close()
-
-    def test_error_frame_drains_trailing_end_before_next_request(self):
-        """エラー応答の直後の end フレームが次回リクエストへ残らない。"""
-        eng = SubprocessTTSEngine("gpt_sovits", {})
-        try:
-            with self.assertRaises(RuntimeError):
-                list(eng.synthesize_stream("BOOM", ref_audio="/x.wav"))
-            next_chunks = list(eng.synthesize_stream("hello", ref_audio="/x.wav"))
-            self.assertEqual(len(next_chunks), 3)
-            np.testing.assert_array_almost_equal(
-                next_chunks[2].audio, np.array([2.0], dtype=np.float32)
-            )
+            self._assert_final_only(eng)
         finally:
             eng.close()
 
-    def test_abort_event_interrupts_blocked_chunk_wait_immediately(self):
-        """フレーム待ち中に abort_event が立つと 120s/600s 待たず即中断し、次回も整合する。"""
-        orig_drain = subprocess_proxy._ABORT_DRAIN_TIMEOUT
-        subprocess_proxy._ABORT_DRAIN_TIMEOUT = 0.3
+    def test_error_response_does_not_leak_its_end_frame(self):
+        """エラーの後に来る終了フレームが、次の依頼の応答に混ざらない。"""
         eng = SubprocessTTSEngine("gpt_sovits", {})
         try:
-            # 1. 初回フレーム到着前 (HANG: 30s 停止) でも abort_event で即解除される
-            ev1 = threading.Event()
-            threading.Timer(0.15, ev1.set).start()
-            t0 = time.monotonic()
-            got1 = list(eng.synthesize_stream("HANG", ref_audio="/x.wav", abort_event=ev1))
-            elapsed1 = time.monotonic() - t0
-            self.assertEqual(got1, [])
-            self.assertLess(elapsed1, 1.5)
-            self.assertTrue(eng._needs_resync)
-
-            # 2. 次リクエストは残余をタイムアウト排出・再起動して正常に完了する
-            got2 = list(eng.synthesize_stream("FINAL", ref_audio="/x.wav"))
-            self.assertEqual(len(got2), 1)
-            np.testing.assert_array_almost_equal(got2[0].audio, np.array([99.0], dtype=np.float32))
-
-            # 3. 1 チャンク受信後の次フレーム待ち中でも abort_event で即解除される
-            ev2 = threading.Event()
-            gen = eng.synthesize_stream("STALL_AFTER_FIRST", ref_audio="/x.wav", abort_event=ev2)
-            first = next(gen)
-            np.testing.assert_array_almost_equal(first.audio, np.array([77.0], dtype=np.float32))
-            threading.Timer(0.15, ev2.set).start()
-            t1 = time.monotonic()
-            rest = list(gen)
-            elapsed2 = time.monotonic() - t1
-            self.assertEqual(rest, [])
-            self.assertLess(elapsed2, 1.5)
-
-            # 4. 続く final_answer リクエストは汚染されず [99.0] のみ返す
-            got3 = list(eng.synthesize_stream("FINAL", ref_audio="/x.wav"))
-            self.assertEqual(len(got3), 1)
-            np.testing.assert_array_almost_equal(got3[0].audio, np.array([99.0], dtype=np.float32))
+            for call in (
+                lambda: list(eng.synthesize_stream("BOOM", ref_audio="/x.wav")),
+                lambda: eng.synthesize("BOOM", ref_audio="/x.wav"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    call()
+                self._assert_final_only(eng)
         finally:
-            subprocess_proxy._ABORT_DRAIN_TIMEOUT = orig_drain
+            eng.close()
+
+    def test_interrupted_caller_leaves_at_once_and_next_request_is_clean(self):
+        """打ち切りで呼び出し側はすぐ抜け、次の依頼は同じ子プロセスで正しく返る。"""
+        eng = SubprocessTTSEngine("gpt_sovits", {})
+        try:
+            abort = threading.Event()
+            stream = iter_interruptible(
+                eng, lambda: eng.synthesize_stream("SLOW", ref_audio="/x.wav"), abort,
+            )
+            self.assertEqual(next(stream).audio.tolist(), [77.0])
+            pid = eng._proc.pid
+            abort.set()
+            self.assertEqual(list(stream), [])
+            chunks = list(iter_interruptible(
+                eng, lambda: eng.synthesize_stream("FINAL", ref_audio="/x.wav"),
+                threading.Event(),
+            ))
+            self.assertEqual([c.audio.tolist() for c in chunks], [[99.0]])
+            self.assertEqual(eng._proc.pid, pid)
+        finally:
             eng.close()
 
 

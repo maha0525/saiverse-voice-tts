@@ -70,16 +70,19 @@ class _TextEngine(TTSEngine):
     def __init__(self) -> None:
         super().__init__({})
         self.texts: List[str] = []
-        self.threads: List[str] = []
+        self.in_use = 0
+        self.max_in_use = 0
         self.gate: Optional[threading.Event] = None
         self.entered = threading.Event()
 
     def synthesize(self, text, ref_audio=None, ref_text=None, params=None) -> SynthesisResult:
         self.texts.append(text)
-        self.threads.append(threading.current_thread().name)
+        self.in_use += 1
+        self.max_in_use = max(self.max_in_use, self.in_use)
         self.entered.set()
         if self.gate is not None:
             self.gate.wait(5)
+        self.in_use -= 1
         audio = np.full(len(text) * 120, _AMPLITUDE.get(text, 0.1), dtype=np.float32)
         return SynthesisResult(audio=audio, sample_rate=SAMPLE_RATE,
                                duration_ms=int(len(audio) / SAMPLE_RATE * 1000))
@@ -307,7 +310,6 @@ class SynthesizePieceTests(_VesselTestBase):
             "p1", "**一つ目** https://example.com/x", message_id="msg-1", timeout=5)
 
         self.assertEqual(self.engine.texts, ["一つ目"])
-        self.assertEqual(self.engine.threads, ["voice-tts-worker"])
         with wave.open(io.BytesIO(audio), "rb") as wf:
             self.assertEqual(wf.getnchannels(), 1)
             self.assertEqual(wf.getsampwidth(), 2)
@@ -377,7 +379,7 @@ class SynthesizePieceTests(_VesselTestBase):
         self.engine.gate.set()
         thread.join(5)
         self.assertEqual(self.engine.texts, ["通常の発話", "一つ目"])
-        self.assertEqual(set(self.engine.threads), {"voice-tts-worker"})
+        self.assertEqual(self.engine.max_in_use, 1)  # エンジンを同時に二重に使わない
         self.assertIn("value", result)
 
     def test_a_queued_piece_is_not_synthesized_after_auto_speak_is_turned_off(self):

@@ -36,7 +36,6 @@ import queue
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, Tuple
 
@@ -55,14 +54,8 @@ _WORKER_PATH = Path(__file__).resolve().parent / "subprocess_worker.py"
 _FIRST_LOAD_TIMEOUT = float(os.environ.get("VOICE_TTS_FIRST_LOAD_TIMEOUT", "600"))
 # 2 フレーム目以降 / ウォーム後の 1 フレームの上限。
 _FRAME_TIMEOUT = float(os.environ.get("VOICE_TTS_FRAME_TIMEOUT", "120"))
-# ストリーム途中打ち切り時に残余フレームと end 印を読み捨てる上限 (秒)。
-# この時間内に end まで届かなければ子プロセスを再起動してフレームずれを防ぐ。
-_ABORT_DRAIN_TIMEOUT = float(os.environ.get("VOICE_TTS_ABORT_DRAIN_TIMEOUT", "3.0"))
-# abort_event 付きでフレーム到着を待つときのポーリング刻み (秒)。
-_ABORT_POLL_INTERVAL = 0.05
 
 _EOF = object()  # reader スレッドが EOF (子プロセス終了) を伝えるための番兵
-_ABORTED = object()  # abort_event により待ちを中断したことを示す番兵
 
 # 子プロセスで動かすエンジン。値は (専用環境の名前, ストリーミング対応か)。
 # 専用環境の名前は addon.json の setup.steps の ``env`` と一致させること。
@@ -166,7 +159,6 @@ class SubprocessTTSEngine(TTSEngine):
         self._reader: Optional[threading.Thread] = None
         self._errlog = None
         self._warm = False  # 子プロセスがモデルロードを終えて 1 度でも音を出したか
-        self._needs_resync = False  # 途中打ち切りで未回収の応答フレームが残っているか
 
     # -- subprocess lifecycle ------------------------------------------
 
@@ -225,7 +217,6 @@ class SubprocessTTSEngine(TTSEngine):
             env=env,
         )
         self._warm = False
-        self._needs_resync = False
         self._queue = queue.Queue()
         self._reader = threading.Thread(
             target=self._reader_loop,
@@ -258,7 +249,6 @@ class SubprocessTTSEngine(TTSEngine):
             except Exception:
                 pass
         self._errlog = None
-        self._needs_resync = False
 
     # -- request helpers -----------------------------------------------
 
@@ -272,106 +262,39 @@ class SubprocessTTSEngine(TTSEngine):
             self._kill_worker()
             raise RuntimeError(f"voice-tts worker: failed to send request: {exc}") from exc
 
-    def _next_payload(
-        self, timeout: float, abort_event: Optional[threading.Event] = None
-    ) -> Any:
-        if abort_event is None:
-            try:
-                payload = self._queue.get(timeout=timeout)
-            except queue.Empty:
-                self._kill_worker()
-                raise RuntimeError(
-                    f"voice-tts worker: no response within {timeout}s (restarting subprocess)"
-                )
-            if payload is _EOF:
-                self._kill_worker()
-                raise RuntimeError("voice-tts worker exited unexpectedly")
-            return payload
-
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            if abort_event.is_set():
-                return _ABORTED
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self._kill_worker()
-                raise RuntimeError(
-                    f"voice-tts worker: no response within {timeout}s (restarting subprocess)"
-                )
-            try:
-                payload = self._queue.get(timeout=min(_ABORT_POLL_INTERVAL, remaining))
-            except queue.Empty:
-                continue
-            if payload is _EOF:
-                self._kill_worker()
-                raise RuntimeError("voice-tts worker exited unexpectedly")
-            return payload
-
-    def _drain_until_end(
-        self, timeout: float, abort_event: Optional[threading.Event] = None
-    ) -> Any:
-        """途中終了・エラー時に現在リクエストの残余フレームと ``end`` 印を読み捨てる。
-
-        子プロセスの常駐モデルを壊さず次のリクエスト境界へ揃える。
-        期限超過・EOF・デコード異常時は子プロセスを kill して次回起動時に
-        新しいキューとパイプへ切り替える。``abort_event`` が立った場合は
-        ``_ABORTED`` を返して即座に制御を戻す。
-        """
-        if self._proc is None:
-            return False
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            if abort_event is not None and abort_event.is_set():
-                return _ABORTED
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                LOGGER.warning(
-                    "voice-tts worker: abandoned response did not finish within %.1fs; "
-                    "restarting subprocess",
-                    timeout,
-                )
-                self._kill_worker()
-                return False
-            slice_timeout = (
-                min(_ABORT_POLL_INTERVAL, remaining)
-                if abort_event is not None
-                else remaining
+    def _next_payload(self, timeout: float) -> bytes:
+        try:
+            payload = self._queue.get(timeout=timeout)
+        except queue.Empty:
+            self._kill_worker()
+            raise RuntimeError(
+                f"voice-tts worker: no response within {timeout}s (restarting subprocess)"
             )
-            try:
-                payload = self._queue.get(timeout=slice_timeout)
-            except queue.Empty:
-                if abort_event is not None:
-                    continue
-                LOGGER.warning(
-                    "voice-tts worker: abandoned response timed out after %.1fs; "
-                    "restarting subprocess",
-                    timeout,
-                )
-                self._kill_worker()
-                return False
-            if payload is _EOF:
-                self._kill_worker()
-                return False
-            try:
-                kind, _value = ipc.decode_response(payload)
-            except Exception:
-                self._kill_worker()
-                return False
-            if kind == "end":
-                return True
+        if payload is _EOF:
+            self._kill_worker()
+            raise RuntimeError("voice-tts worker exited unexpectedly")
+        return payload  # type: ignore[return-value]
 
-    def _ensure_synced_worker(
-        self, abort_event: Optional[threading.Event] = None
-    ) -> bool:
-        """前回の途中打ち切り残余があれば境界まで整えた上で稼働中の子プロセスを確保する。"""
-        if self._needs_resync:
-            if self._proc is not None:
-                res = self._drain_until_end(_ABORT_DRAIN_TIMEOUT, abort_event=abort_event)
-                if res is _ABORTED:
-                    return False
-            self._needs_resync = False
-        self._ensure_worker()
-        return True
+    def _discard_rest(self, timeout: float) -> None:
+        """送った依頼の応答を、終了フレーム (``end``) まで読み捨てる。
+
+        呼び出し側が途中で合成をやめたときと、エラーフレームを受け取ったときに
+        呼ぶ。読み残すと、次の依頼がこの応答の残りを自分の音として受け取って
+        しまう。子プロセスは依頼を途中で止められないので、終わるまで待つ。待つ
+        上限は普段の受け取りと同じ (超えたら子プロセスを作り直す) — 短くすると、
+        普通に合成中の子プロセスを落として、モデルの読み込みからやり直させる。
+        """
+        try:
+            while True:
+                kind, _value = ipc.decode_response(self._next_payload(timeout))
+                if kind == "end":
+                    return
+                if kind != "error":
+                    self._warm = True
+                timeout = _FRAME_TIMEOUT
+        except Exception as exc:
+            LOGGER.warning("voice-tts worker: could not finish an abandoned response: %s", exc)
+            self._kill_worker()
 
     # -- TTSEngine interface -------------------------------------------
 
@@ -381,25 +304,15 @@ class SubprocessTTSEngine(TTSEngine):
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
-        abort_event: Optional[threading.Event] = None,
     ) -> Iterator[SynthesisChunk]:
         with self._lock:
-            if abort_event is not None and abort_event.is_set():
-                return
-            if not self._ensure_synced_worker(abort_event=abort_event):
-                return
-            request_sent = False
-            finished = False
-            aborted_mid_request = False
+            self._ensure_worker()
+            self._send("stream", text, ref_audio, ref_text, params)
+            timeout = _FRAME_TIMEOUT if self._warm else _FIRST_LOAD_TIMEOUT
+            ended = False
             try:
-                self._send("stream", text, ref_audio, ref_text, params)
-                request_sent = True
-                timeout = _FRAME_TIMEOUT if self._warm else _FIRST_LOAD_TIMEOUT
                 while True:
-                    payload = self._next_payload(timeout, abort_event=abort_event)
-                    if payload is _ABORTED:
-                        aborted_mid_request = True
-                        return
+                    payload = self._next_payload(timeout)
                     timeout = _FRAME_TIMEOUT
                     kind, value = ipc.decode_response(payload)
                     if kind == "chunk":
@@ -411,20 +324,14 @@ class SubprocessTTSEngine(TTSEngine):
                         audio, sr, _dur = value
                         yield SynthesisChunk(audio=audio.copy(), sample_rate=sr)
                     elif kind == "end":
-                        finished = True
+                        ended = True
                         return
                     elif kind == "error":
                         raise RuntimeError(f"voice-tts worker: {value}")
             finally:
-                if request_sent and not finished and self._proc is not None:
-                    if aborted_mid_request or (
-                        abort_event is not None and abort_event.is_set()
-                    ):
-                        # 打ち切り時は playback_worker の sd_stream / HTTP 停止を
-                        # 待たせないよう即座に戻し、次回リクエスト開始前に残余を排出する。
-                        self._needs_resync = True
-                    else:
-                        self._drain_until_end(_ABORT_DRAIN_TIMEOUT)
+                # _proc が None = 応答なし・終了で既に落としてある
+                if not ended and self._proc is not None:
+                    self._discard_rest(timeout)
 
     def synthesize(
         self,
@@ -432,53 +339,33 @@ class SubprocessTTSEngine(TTSEngine):
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
-        abort_event: Optional[threading.Event] = None,
     ) -> SynthesisResult:
         with self._lock:
-            if abort_event is not None and abort_event.is_set():
-                return None  # type: ignore[return-value]
-            if not self._ensure_synced_worker(abort_event=abort_event):
-                return None  # type: ignore[return-value]
-            request_sent = False
-            finished = False
-            aborted_mid_request = False
+            self._ensure_worker()
+            self._send("synthesize", text, ref_audio, ref_text, params)
+            timeout = _FRAME_TIMEOUT if self._warm else _FIRST_LOAD_TIMEOUT
             result: Optional[SynthesisResult] = None
-            try:
-                self._send("synthesize", text, ref_audio, ref_text, params)
-                request_sent = True
-                timeout = _FRAME_TIMEOUT if self._warm else _FIRST_LOAD_TIMEOUT
-                while True:
-                    payload = self._next_payload(timeout, abort_event=abort_event)
-                    if payload is _ABORTED:
-                        aborted_mid_request = True
-                        return None  # type: ignore[return-value]
-                    timeout = _FRAME_TIMEOUT
-                    kind, value = ipc.decode_response(payload)
-                    if kind == "result":
-                        self._warm = True
-                        audio, sr, dur = value
-                        result = SynthesisResult(audio=audio.copy(), sample_rate=sr, duration_ms=dur)
-                    elif kind == "chunk":  # 念のため
-                        self._warm = True
-                        audio, sr = value
-                        result = SynthesisResult(
-                            audio=audio.copy(),
-                            sample_rate=sr,
-                            duration_ms=int(len(audio) / sr * 1000) if sr else 0,
-                        )
-                    elif kind == "end":
-                        finished = True
-                        break
-                    elif kind == "error":
-                        raise RuntimeError(f"voice-tts worker: {value}")
-            finally:
-                if request_sent and not finished and self._proc is not None:
-                    if aborted_mid_request or (
-                        abort_event is not None and abort_event.is_set()
-                    ):
-                        self._needs_resync = True
-                    else:
-                        self._drain_until_end(_ABORT_DRAIN_TIMEOUT)
+            while True:
+                payload = self._next_payload(timeout)
+                timeout = _FRAME_TIMEOUT
+                kind, value = ipc.decode_response(payload)
+                if kind == "result":
+                    self._warm = True
+                    audio, sr, dur = value
+                    result = SynthesisResult(audio=audio.copy(), sample_rate=sr, duration_ms=dur)
+                elif kind == "chunk":  # 念のため
+                    self._warm = True
+                    audio, sr = value
+                    result = SynthesisResult(
+                        audio=audio.copy(),
+                        sample_rate=sr,
+                        duration_ms=int(len(audio) / sr * 1000) if sr else 0,
+                    )
+                elif kind == "end":
+                    break
+                elif kind == "error":
+                    self._discard_rest(timeout)
+                    raise RuntimeError(f"voice-tts worker: {value}")
             if result is None:
                 raise RuntimeError("voice-tts worker: no audio produced")
             return result
@@ -506,4 +393,3 @@ class SubprocessTTSEngine(TTSEngine):
                 except Exception:
                     pass
             self._errlog = None
-            self._needs_resync = False

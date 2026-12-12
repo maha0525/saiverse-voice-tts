@@ -108,32 +108,16 @@ def subscribe_stream(
     mod = _audio_stream_module()
     if mod is None:
         return None
-    if not create_placeholder or version is not None:
-        try:
-            return mod.subscribe(
-                message_id,
-                version=version,
-                create_placeholder=create_placeholder,
-            )
-        except TypeError:
-            if version is not None:
-                try:
-                    return mod.subscribe(message_id, version=version)
-                except TypeError:
-                    pass
-    return mod.subscribe(message_id)
+    return mod.subscribe(
+        message_id, version=version, create_placeholder=create_placeholder,
+    )
 
 
 def has_active_stream(message_id: str, version: Optional[str] = None) -> bool:
     mod = _audio_stream_module()
     if mod is None:
         return False
-    if version is not None:
-        try:
-            return bool(mod.has_stream(message_id, version=version))
-        except TypeError:
-            pass
-    return bool(mod.has_stream(message_id))
+    return bool(mod.has_stream(message_id, version=version))
 
 
 def _resolve_audio_file(fs_path: str) -> Path | None:

@@ -30,20 +30,13 @@ import base64
 import json
 import logging
 import os
-import threading
 import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import httpx
 import numpy as np
 
-from .base import (
-    SynthesisChunk,
-    SynthesisResult,
-    TTSEngine,
-    iter_cancellable_stream,
-    shutdown_httpx_response_socket,
-)
+from .base import SynthesisChunk, SynthesisResult, TTSEngine
 
 LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +52,7 @@ _FLUSH_THRESHOLD_BYTES = 4800  # 50 ms @ 24kHz, 16-bit mono PCM
 class GeminiTTSEngine(TTSEngine):
     name = "gemini_tts"
     supports_streaming = True
+    concurrent_requests = True  # 依頼ごとに独立した HTTP 接続
 
     def __init__(self, engine_config: Dict[str, Any]):
         super().__init__(engine_config)
@@ -231,8 +225,6 @@ class GeminiTTSEngine(TTSEngine):
         self,
         body: Dict[str, Any],
         api_key: str,
-        abort_event: Optional[threading.Event] = None,
-        active_response: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Tuple[bytes, int]]:
         """Gemini Interactions API に POST し、audio delta を ``(pcm_bytes, sample_rate)`` で yield。
 
@@ -251,8 +243,6 @@ class GeminiTTSEngine(TTSEngine):
         attempt = 0
         yielded_any = False
         while True:
-            if abort_event is not None and abort_event.is_set():
-                return
             try:
                 with httpx.stream(
                     "POST",
@@ -261,69 +251,55 @@ class GeminiTTSEngine(TTSEngine):
                     headers=headers,
                     timeout=self._timeout,
                 ) as resp:
-                    if active_response is not None:
-                        active_response["resp"] = resp
-                    try:
-                        if abort_event is not None and abort_event.is_set():
-                            return
-                        if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
-                            LOGGER.warning(
-                                "gemini_tts: HTTP %d (attempt %d), retrying",
-                                resp.status_code, attempt + 1,
+                    if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
+                        LOGGER.warning(
+                            "gemini_tts: HTTP %d (attempt %d), retrying",
+                            resp.status_code, attempt + 1,
+                        )
+                        attempt += 1
+                        time.sleep(_RETRY_BASE_SLEEP * attempt)
+                        continue
+                    if resp.status_code >= 400:
+                        # httpx.stream の応答本文を読んでから raise しないと、
+                        # 下の except で resp.text が読めず Gemini が返した
+                        # エラー理由がログに残らない。
+                        resp.read()
+                    resp.raise_for_status()
+                    for event in self._iter_sse_payloads(resp.iter_lines()):
+                        event_type = event.get("event_type")
+                        if event_type == "step.delta":
+                            delta = event.get("delta") or {}
+                            if delta.get("type") == "audio":
+                                b64 = delta.get("data")
+                                if b64:
+                                    pcm = base64.b64decode(b64)
+                                    if pcm:
+                                        sr_raw = delta.get("sample_rate")
+                                        sr = int(sr_raw) if sr_raw else _PCM_SAMPLE_RATE
+                                        yielded_any = True
+                                        yield pcm, sr
+                        elif event_type == "error":
+                            err = event.get("error") or {}
+                            code = err.get("code") or "unknown"
+                            msg = err.get("message") or str(err)
+                            LOGGER.error(
+                                "gemini_tts: stream error model=%s voice=%s code=%s: %s",
+                                model, voice_id, code, msg,
                             )
-                            attempt += 1
-                            if abort_event is not None:
-                                if abort_event.wait(timeout=_RETRY_BASE_SLEEP * attempt):
-                                    return
-                            else:
-                                time.sleep(_RETRY_BASE_SLEEP * attempt)
-                            continue
-                        if resp.status_code >= 400:
-                            # httpx.stream の応答本文を読んでから raise しないと、
-                            # 下の except で resp.text が読めず Gemini が返した
-                            # エラー理由がログに残らない。
-                            resp.read()
-                        resp.raise_for_status()
-                        for event in self._iter_sse_payloads(resp.iter_lines()):
-                            if abort_event is not None and abort_event.is_set():
-                                return
-                            event_type = event.get("event_type")
-                            if event_type == "step.delta":
-                                delta = event.get("delta") or {}
-                                if delta.get("type") == "audio":
-                                    b64 = delta.get("data")
-                                    if b64:
-                                        pcm = base64.b64decode(b64)
-                                        if pcm:
-                                            sr_raw = delta.get("sample_rate")
-                                            sr = int(sr_raw) if sr_raw else _PCM_SAMPLE_RATE
-                                            yielded_any = True
-                                            yield pcm, sr
-                            elif event_type == "error":
-                                err = event.get("error") or {}
-                                code = err.get("code") or "unknown"
-                                msg = err.get("message") or str(err)
+                            raise RuntimeError(
+                                f"gemini_tts: API stream error ({code}): {msg}"
+                            )
+                        elif event_type == "interaction.completed":
+                            interaction = event.get("interaction") or {}
+                            if interaction.get("status") == "failed":
+                                err = interaction.get("error") or "interaction failed"
                                 LOGGER.error(
-                                    "gemini_tts: stream error model=%s voice=%s code=%s: %s",
-                                    model, voice_id, code, msg,
+                                    "gemini_tts: interaction failed model=%s voice=%s: %s",
+                                    model, voice_id, err,
                                 )
                                 raise RuntimeError(
-                                    f"gemini_tts: API stream error ({code}): {msg}"
+                                    f"gemini_tts: interaction failed: {err}"
                                 )
-                            elif event_type == "interaction.completed":
-                                interaction = event.get("interaction") or {}
-                                if interaction.get("status") == "failed":
-                                    err = interaction.get("error") or "interaction failed"
-                                    LOGGER.error(
-                                        "gemini_tts: interaction failed model=%s voice=%s: %s",
-                                        model, voice_id, err,
-                                    )
-                                    raise RuntimeError(
-                                        f"gemini_tts: interaction failed: {err}"
-                                    )
-                    finally:
-                        if active_response is not None and active_response.get("resp") is resp:
-                            active_response["resp"] = None
                 return
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
@@ -338,19 +314,13 @@ class GeminiTTSEngine(TTSEngine):
                 )
                 raise
             except httpx.HTTPError as exc:
-                if abort_event is not None and abort_event.is_set():
-                    return
                 if not yielded_any and attempt < _MAX_RETRIES:
                     LOGGER.warning(
                         "gemini_tts: network error %s (attempt %d), retrying",
                         exc, attempt + 1,
                     )
                     attempt += 1
-                    if abort_event is not None:
-                        if abort_event.wait(timeout=_RETRY_BASE_SLEEP * attempt):
-                            return
-                    else:
-                        time.sleep(_RETRY_BASE_SLEEP * attempt)
+                    time.sleep(_RETRY_BASE_SLEEP * attempt)
                     continue
                 LOGGER.error("gemini_tts: network error: %s", exc)
                 raise
@@ -369,17 +339,12 @@ class GeminiTTSEngine(TTSEngine):
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
-        abort_event: Optional[threading.Event] = None,
     ) -> SynthesisResult:
         chunks: List[np.ndarray] = []
         sample_rate = _PCM_SAMPLE_RATE
-        for chunk in self.synthesize_stream(
-            text, ref_audio, ref_text, params, abort_event=abort_event,
-        ):
+        for chunk in self.synthesize_stream(text, ref_audio, ref_text, params):
             sample_rate = chunk.sample_rate
             chunks.append(chunk.audio)
-        if abort_event is not None and abort_event.is_set():
-            return None  # type: ignore[return-value]
         if not chunks:
             audio = np.zeros(0, dtype=np.float32)
         else:
@@ -397,10 +362,7 @@ class GeminiTTSEngine(TTSEngine):
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
-        abort_event: Optional[threading.Event] = None,
     ) -> Iterator[SynthesisChunk]:
-        if abort_event is not None and abort_event.is_set():
-            return
         if ref_audio:
             LOGGER.debug(
                 "gemini_tts: ref_audio is ignored (Voice ID / prebuilt voice only)."
@@ -433,27 +395,7 @@ class GeminiTTSEngine(TTSEngine):
         # int16 PCM は 2 byte 境界に揃える必要があるため、端数 1 byte は次回へ持ち越す。
         buf = bytearray()
         current_sr = _PCM_SAMPLE_RATE
-        active_response: Dict[str, Any] = {"resp": None}
-
-        def _make_raw_iter() -> Iterator[Tuple[bytes, int]]:
-            return self._post_streaming_pcm(
-                body,
-                api_key,
-                abort_event=abort_event,
-                active_response=active_response,
-            )
-
-        def _on_abort() -> None:
-            resp = active_response.get("resp")
-            if resp is not None:
-                shutdown_httpx_response_socket(resp)
-
-        for raw, sr in iter_cancellable_stream(
-            _make_raw_iter,
-            abort_event,
-            on_abort=_on_abort,
-            thread_name="voice-tts-gemini-reader",
-        ):
+        for raw, sr in self._post_streaming_pcm(body, api_key):
             if buf and sr != current_sr:
                 emit_len = len(buf) - (len(buf) % 2)
                 if emit_len > 0:
@@ -468,8 +410,6 @@ class GeminiTTSEngine(TTSEngine):
                     audio = self._pcm_bytes_to_audio_np(bytes(buf[:emit_len]))
                     del buf[:emit_len]
                     yield SynthesisChunk(audio=audio, sample_rate=current_sr)
-        if abort_event is not None and abort_event.is_set():
-            return
         if buf:
             emit_len = len(buf) - (len(buf) % 2)
             if emit_len > 0:

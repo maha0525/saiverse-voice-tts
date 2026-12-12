@@ -32,7 +32,7 @@ from __future__ import annotations
 import logging
 import threading
 from dataclasses import dataclass, field
-from queue import Queue
+from queue import Empty, Queue
 from typing import Any, Dict, List, Optional
 
 LOGGER = logging.getLogger(__name__)
@@ -354,6 +354,7 @@ __all__ = [
     "subscribe_pcm",
     "get_pcm_stream_info",
     "discard_pcm_stream",
+    "rewind_pcm_stream",
 ]
 
 
@@ -407,6 +408,30 @@ def push_pcm_chunk(message_id: str, pcm_bytes: bytes) -> None:
         consumers = list(ctx.consumers)
     for q in consumers:
         q.put(pcm_bytes)
+
+
+def rewind_pcm_stream(message_id: str) -> None:
+    """Drop the PCM sent so far but keep the stream and its consumers open.
+
+    For a message whose speech is replaced midway (commentary -> final_answer).
+    Physical vessels subscribe once per message and are not told about a second
+    stream, so closing this one would leave them silent for the replacement.
+    Chunks not yet picked up by a consumer are dropped too.
+    """
+    if not message_id:
+        return
+    with _STREAMS_LOCK:
+        ctx = _PCM_STREAMS.get(str(message_id))
+        if ctx is None or ctx.closed:
+            return
+        ctx.frames.clear()
+        consumers = list(ctx.consumers)
+    for q in consumers:
+        try:
+            while True:
+                q.get_nowait()
+        except Empty:
+            pass
 
 
 def close_pcm_stream(message_id: str) -> None:

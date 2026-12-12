@@ -20,20 +20,13 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional
 
 import httpx
 import numpy as np
 
-from .base import (
-    SynthesisChunk,
-    SynthesisResult,
-    TTSEngine,
-    iter_cancellable_stream,
-    shutdown_httpx_response_socket,
-)
+from .base import SynthesisChunk, SynthesisResult, TTSEngine
 
 LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +56,7 @@ _DEFAULT_VOICE_SETTINGS = {
 class ElevenLabsEngine(TTSEngine):
     name = "elevenlabs"
     supports_streaming = True
+    concurrent_requests = True  # 依頼ごとに独立した HTTP 接続
 
     def __init__(self, engine_config: Dict[str, Any]):
         super().__init__(engine_config)
@@ -157,8 +151,6 @@ class ElevenLabsEngine(TTSEngine):
         body: Dict[str, Any],
         api_key: str,
         output_format: str,
-        abort_event: Optional[threading.Event] = None,
-        active_response: Optional[Dict[str, Any]] = None,
     ) -> Iterator[bytes]:
         headers = {
             "xi-api-key": api_key,
@@ -168,8 +160,6 @@ class ElevenLabsEngine(TTSEngine):
         url = self._stream_url(voice_id, output_format)
         attempt = 0
         while True:
-            if abort_event is not None and abort_event.is_set():
-                return
             try:
                 with httpx.stream(
                     "POST",
@@ -178,37 +168,23 @@ class ElevenLabsEngine(TTSEngine):
                     headers=headers,
                     timeout=self._timeout,
                 ) as resp:
-                    if active_response is not None:
-                        active_response["resp"] = resp
-                    try:
-                        if abort_event is not None and abort_event.is_set():
-                            return
-                        if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
-                            LOGGER.warning(
-                                "elevenlabs: HTTP %d (attempt %d), retrying",
-                                resp.status_code, attempt + 1,
-                            )
-                            attempt += 1
-                            if abort_event is not None:
-                                if abort_event.wait(timeout=_RETRY_BASE_SLEEP * attempt):
-                                    return
-                            else:
-                                time.sleep(_RETRY_BASE_SLEEP * attempt)
-                            continue
-                        if resp.status_code >= 400:
-                            # httpx.stream の応答は本文をまだ読んでいないので、
-                            # 読まずに raise すると下の except で resp.text が読めず、
-                            # ElevenLabs が返した理由 (402 の中身など) がログに残らない。
-                            resp.read()
-                        resp.raise_for_status()
-                        for chunk in resp.iter_bytes():
-                            if abort_event is not None and abort_event.is_set():
-                                return
-                            if chunk:
-                                yield chunk
-                    finally:
-                        if active_response is not None and active_response.get("resp") is resp:
-                            active_response["resp"] = None
+                    if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
+                        LOGGER.warning(
+                            "elevenlabs: HTTP %d (attempt %d), retrying",
+                            resp.status_code, attempt + 1,
+                        )
+                        attempt += 1
+                        time.sleep(_RETRY_BASE_SLEEP * attempt)
+                        continue
+                    if resp.status_code >= 400:
+                        # httpx.stream の応答は本文をまだ読んでいないので、
+                        # 読まずに raise すると下の except で resp.text が読めず、
+                        # ElevenLabs が返した理由 (402 の中身など) がログに残らない。
+                        resp.read()
+                    resp.raise_for_status()
+                    for chunk in resp.iter_bytes():
+                        if chunk:
+                            yield chunk
                 return
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
@@ -223,19 +199,13 @@ class ElevenLabsEngine(TTSEngine):
                 )
                 raise
             except httpx.HTTPError as exc:
-                if abort_event is not None and abort_event.is_set():
-                    return
                 if attempt < _MAX_RETRIES:
                     LOGGER.warning(
                         "elevenlabs: network error %s (attempt %d), retrying",
                         exc, attempt + 1,
                     )
                     attempt += 1
-                    if abort_event is not None:
-                        if abort_event.wait(timeout=_RETRY_BASE_SLEEP * attempt):
-                            return
-                    else:
-                        time.sleep(_RETRY_BASE_SLEEP * attempt)
+                    time.sleep(_RETRY_BASE_SLEEP * attempt)
                     continue
                 LOGGER.error("elevenlabs: network error after retry: %s", exc)
                 raise
@@ -254,15 +224,10 @@ class ElevenLabsEngine(TTSEngine):
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
-        abort_event: Optional[threading.Event] = None,
     ) -> SynthesisResult:
         chunks: List[np.ndarray] = []
-        for chunk in self.synthesize_stream(
-            text, ref_audio, ref_text, params, abort_event=abort_event,
-        ):
+        for chunk in self.synthesize_stream(text, ref_audio, ref_text, params):
             chunks.append(chunk.audio)
-        if abort_event is not None and abort_event.is_set():
-            return None  # type: ignore[return-value]
         if not chunks:
             audio = np.zeros(0, dtype=np.float32)
         else:
@@ -280,10 +245,7 @@ class ElevenLabsEngine(TTSEngine):
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
-        abort_event: Optional[threading.Event] = None,
     ) -> Iterator[SynthesisChunk]:
-        if abort_event is not None and abort_event.is_set():
-            return
         if ref_audio:
             LOGGER.debug(
                 "elevenlabs: ref_audio is ignored in v1 (manual voice_id only). "
@@ -323,29 +285,7 @@ class ElevenLabsEngine(TTSEngine):
         # flush 時に奇数 byte が末尾に来たら次回まで持ち越す。
         buf = bytearray()
         flush_threshold = 4800
-        active_response: Dict[str, Any] = {"resp": None}
-
-        def _make_raw_iter() -> Iterator[bytes]:
-            return self._post_streaming_pcm(
-                voice_id,
-                body,
-                api_key,
-                output_format,
-                abort_event=abort_event,
-                active_response=active_response,
-            )
-
-        def _on_abort() -> None:
-            resp = active_response.get("resp")
-            if resp is not None:
-                shutdown_httpx_response_socket(resp)
-
-        for raw in iter_cancellable_stream(
-            _make_raw_iter,
-            abort_event,
-            on_abort=_on_abort,
-            thread_name="voice-tts-elevenlabs-reader",
-        ):
+        for raw in self._post_streaming_pcm(voice_id, body, api_key, output_format):
             buf.extend(raw)
             if len(buf) >= flush_threshold:
                 emit_len = len(buf) - (len(buf) % 2)
@@ -353,8 +293,6 @@ class ElevenLabsEngine(TTSEngine):
                     audio = self._pcm_bytes_to_audio_np(bytes(buf[:emit_len]))
                     del buf[:emit_len]
                     yield SynthesisChunk(audio=audio, sample_rate=_PCM_SAMPLE_RATE)
-        if abort_event is not None and abort_event.is_set():
-            return
         if buf:
             emit_len = len(buf) - (len(buf) % 2)
             if emit_len > 0:

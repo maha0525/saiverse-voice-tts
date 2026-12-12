@@ -21,7 +21,7 @@ import types
 import wave
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -32,6 +32,7 @@ if str(_PACK_ROOT) not in sys.path:
     sys.path.insert(0, str(_PACK_ROOT))
 
 from tools.speak import audio_stream, playback_worker  # noqa: E402
+from tools.speak.engine import interruptible  # noqa: E402
 
 
 def _make_fake_host_modules(events: list, metadata_writes: list):
@@ -450,62 +451,261 @@ def test_discarded_stream_does_not_create_hanging_placeholder_on_http_subscribe(
         audio_stream.discard_stream(msg_id)
 
 
-def test_reset_interrupts_engine_blocked_waiting_for_next_chunk(tmp_path):
-    """reset_message_stream wakes a synthesis engine blocked waiting for its next chunk."""
-    events: list = []
-    meta: list = []
-    host_mods = _make_fake_host_modules(events, meta)
-    first_chunk_sent = threading.Event()
-    wait_interrupted = threading.Event()
+class _BlockingEngine:
+    """"長い独り言。" の途中 (または最初の音の前) で止まる、打ち切りを知らないエンジン。"""
 
-    class _BlockingAbortAwareEngine:
-        supports_streaming = True
+    def __init__(self, *, supports_streaming=True, concurrent=False, block_before_first=False):
+        self.supports_streaming = supports_streaming
+        self.concurrent_requests = concurrent
+        self.block_before_first = block_before_first
+        self.blocked = threading.Event()
+        self.release = threading.Event()
+        self.in_use = 0
+        self.max_in_use = 0
+        self._lock = threading.Lock()
 
-        def synthesize_stream(self, text, ref_audio=None, ref_text=None, params=None, abort_event=None):
-            if text == "長い独り言。":
-                yield SimpleNamespace(audio=np.full(1600, 0.2, dtype=np.float32), sample_rate=16000)
-                first_chunk_sent.set()
-                # Simulate a subprocess/HTTP wait up to 30s for the next chunk
-                assert abort_event is not None
-                if abort_event.wait(timeout=30.0):
-                    wait_interrupted.set()
-                    return
-                yield SimpleNamespace(audio=np.full(1600, 0.2, dtype=np.float32), sample_rate=16000)
-            else:
-                yield SimpleNamespace(audio=np.full(2400, 0.6, dtype=np.float32), sample_rate=16000)
+    def _chunk(self, n):
+        return SimpleNamespace(
+            audio=np.full(n, 0.2, dtype=np.float32), sample_rate=16000, duration_ms=100,
+        )
 
-        def synthesize(self, text, **_kwargs):
-            return SimpleNamespace(audio=np.zeros(400, dtype=np.float32), sample_rate=16000, duration_ms=25)
+    def _block(self):
+        self.blocked.set()
+        assert self.release.wait(timeout=20.0)
 
-    engine = _BlockingAbortAwareEngine()
-    worker = playback_worker._TTSWorker()
-    msg_id = "msg-blocked-chunk-wait"
-    with patch.dict(sys.modules, host_mods), \
-         patch.object(worker, "_prepare_synthesis", return_value=_make_setup(engine, streaming=True)), \
-         patch.object(worker, "_apply_pronunciation", side_effect=lambda t, *_: t), \
-         patch.object(playback_worker, "_out_dir", return_value=tmp_path):
+    def synthesize_stream(self, text, **_kwargs):
+        with self._lock:
+            self.in_use += 1
+            self.max_in_use = max(self.max_in_use, self.in_use)
         try:
-            j_comm = worker.enqueue("長い独り言。", "p1", message_id=msg_id, pulse_id="pulse-blk", sub_seq=1, is_final=False)
-            assert first_chunk_sent.wait(timeout=5.0)
-
-            t0 = time.monotonic()
-            worker.reset_message_stream(msg_id, pulse_id="pulse-blk")
-            assert wait_interrupted.wait(timeout=2.0)
-            assert time.monotonic() - t0 < 2.0
-
-            j_final = worker.enqueue("答えだよ！", "p1", message_id=msg_id, pulse_id="pulse-blk", sub_seq=2, is_final=True)
-            worker._queue.join()
-            assert audio_stream.has_stream(msg_id, version=j_comm) is False
-            assert audio_stream.has_stream(msg_id, version=j_final) is True
+            if text == "長い独り言。":
+                if not self.block_before_first:
+                    yield self._chunk(1600)
+                self._block()
+                yield self._chunk(1600)
+            else:
+                yield self._chunk(2400)
         finally:
-            worker.shutdown()
+            with self._lock:
+                self.in_use -= 1
+
+    def synthesize(self, text, **_kwargs):
+        return list(self.synthesize_stream(text))[-1]
+
+
+class _Harness:
+    """本物のワーカースレッドと配信を、偽のエンジン・偽の本体で動かす。"""
+
+    def __init__(self, engine, tmp_path, *, streaming=True):
+        self.events: list = []
+        self.worker = playback_worker._TTSWorker()
+        self._patches = [
+            patch.dict(sys.modules, _make_fake_host_modules(self.events, [])),
+            patch.object(self.worker, "_prepare_synthesis",
+                         return_value=_make_setup(engine, streaming=streaming)),
+            patch.object(self.worker, "_apply_pronunciation", side_effect=lambda t, *_: t),
+            patch.object(playback_worker, "_out_dir", return_value=tmp_path),
+        ]
+
+    def __enter__(self):
+        for p in self._patches:
+            p.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self.worker.shutdown()
+        for p in reversed(self._patches):
+            p.stop()
+        for msg_id in {e["message_id"] for e in self.events}:
             audio_stream.discard_stream(msg_id)
             audio_stream.discard_pcm_stream(msg_id)
 
-    ev_names = [e["event"] for e in events]
-    assert ev_names == ["audio_ready", "audio_preempt", "audio_ready", "audio_completed"]
-    assert events[2]["data"]["preempt"] is True
-    assert events[2]["data"]["audio_stream_url"].endswith(f"?v={j_final}")
+    def names(self):
+        return [e["event"] for e in self.events]
+
+    def wait_for(self, count, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while len(self.events) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return self.names()
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("block_before_first", [True, False])
+def test_final_answer_does_not_wait_for_a_blocked_cloud_engine(
+    tmp_path, streaming, block_before_first,
+):
+    """接続・ヘッダ・次のデータのどこで止まっていても、最終回答はすぐ鳴り始める。"""
+    engine = _BlockingEngine(
+        supports_streaming=streaming, concurrent=True, block_before_first=block_before_first,
+    )
+    with _Harness(engine, tmp_path, streaming=streaming) as h:
+        h.worker.enqueue("長い独り言。", "p1", message_id="m-cloud", sub_seq=1, is_final=False)
+        assert engine.blocked.wait(timeout=5.0)
+        h.worker.reset_message_stream("m-cloud")
+        j_final = h.worker.enqueue("答えだよ！", "p1", message_id="m-cloud", sub_seq=2, is_final=True)
+        h.worker._queue.join()  # エンジンはまだ止まったまま
+        assert not engine.release.is_set()
+        engine.release.set()
+
+    after = h.events[h.names().index("audio_preempt") + 1:]
+    assert [e["event"] for e in after] == (
+        ["audio_ready", "audio_completed"] if streaming else ["audio_ready"]
+    )
+    assert after[0]["data"]["preempt"] is True
+    assert all(j_final in str(e["data"]) for e in after)
+
+
+def test_shared_engine_is_never_used_twice_at_once(tmp_path):
+    """同時に使えないエンジンでは、止める知らせと別の仕事は待たず、次の合成だけが待つ。"""
+    engine = _BlockingEngine()
+    with _Harness(engine, tmp_path) as h:
+        h.worker.enqueue("長い独り言。", "p1", message_id="m-shared", sub_seq=1, is_final=False)
+        assert engine.blocked.wait(timeout=5.0)
+        assert h.wait_for(1) == ["audio_ready"]
+        h.worker.reset_message_stream("m-shared")
+        h.worker._queue.join()  # 打ち切りそのものはエンジンを待たない
+        assert audio_stream.has_stream("m-shared") is False
+
+        h.worker.enqueue("答えだよ！", "p1", message_id="m-shared", sub_seq=2, is_final=True)
+        time.sleep(0.2)
+        assert h.names() == ["audio_ready", "audio_preempt"]
+        engine.release.set()
+        h.worker._queue.join()
+    assert engine.max_in_use == 1
+    assert h.names() == ["audio_ready", "audio_preempt", "audio_ready", "audio_completed"]
+
+
+def test_interruptible_call_passes_errors_and_skips_the_engine_when_aborted_in_line():
+    engine = SimpleNamespace()
+    used: list = []
+
+    def failing():
+        yield 1
+        raise ValueError("engine failure")
+
+    stream = interruptible.iter_interruptible(engine, failing, threading.Event())
+    assert next(stream) == 1
+    with pytest.raises(ValueError, match="engine failure"):
+        next(stream)
+
+    abort = threading.Event()
+    with interruptible.exclusive_use(engine):  # 前の合成の後片づけ中
+        threading.Timer(0.1, abort.set).start()
+        assert interruptible.call_interruptible(engine, lambda: used.append(1), abort) is None
+    time.sleep(0.2)
+    assert used == []
+
+
+@pytest.mark.parametrize("preempt_at", ["_save_wav", "set_metadata"])
+def test_old_voice_is_never_announced_after_the_stop_signal(tmp_path, preempt_at):
+    """保存中・知らせの直前に打ち切られても、「止めて」の後に古い声の「鳴らして」を出さない。"""
+    engine = _FakeStreamEngine({
+        "考えるね。": [(np.full(1600, 0.2, dtype=np.float32), 16000)],
+        "答えだよ！": [(np.full(2400, 0.5, dtype=np.float32), 16000)],
+    })
+    with _Harness(engine, tmp_path, streaming=False) as h:
+        resetter = threading.Thread(target=h.worker.reset_message_stream, args=("m-save",))
+        fired = threading.Event()
+
+        def reset_once():
+            if not fired.is_set():
+                fired.set()
+                resetter.start()
+                resetter.join(timeout=0.3)  # ロックの中なら、送信が済むまで進めない
+
+        if preempt_at == "_save_wav":
+            real = h.worker._save_wav
+            target = patch.object(
+                h.worker, "_save_wav", side_effect=lambda *a: (reset_once(), real(*a))[1],
+            )
+        else:
+            mod = sys.modules["saiverse.addon_metadata"]
+            target = patch.object(mod, "set_metadata", side_effect=lambda **_k: reset_once())
+        with target:
+            j_old = h.worker.enqueue("考えるね。", "p1", message_id="m-save", sub_seq=1, is_final=False)
+            h.worker._queue.join()
+            resetter.join(timeout=5.0)
+        h.worker.enqueue("答えだよ！", "p1", message_id="m-save", sub_seq=2, is_final=True)
+        h.worker._queue.join()
+
+    stop = h.names().index("audio_preempt")
+    assert all(j_old not in str(e["data"]) for e in h.events[stop:])
+    assert h.names()[stop:] == ["audio_preempt", "audio_ready"]
+
+
+def _drain(q):
+    out = []
+    while not q.empty():
+        out.append(q.get_nowait())
+    return out
+
+
+@pytest.mark.parametrize("final_text", ["答えだよ！", ""])
+def test_physical_vessel_hears_the_final_answer_on_its_single_subscription(tmp_path, final_text):
+    """StackChan は一つの発話を一度しか購読しない。打ち切りの後も同じ購読に最終回答が届く。"""
+    engine = _FakeStreamEngine({
+        "考えるね。": [(np.full(1600, 0.2, dtype=np.float32), 16000)],
+        "答えだよ！": [(np.full(2400, 0.5, dtype=np.float32), 16000)],
+    })
+    with _Harness(engine, tmp_path) as h:
+        q = audio_stream.subscribe_pcm("m-vessel")
+        h.worker.enqueue("考えるね。", "p1", message_id="m-vessel", sub_seq=1, is_final=False)
+        h.worker._queue.join()
+        assert [len(b) for b in _drain(q)] == [3200]
+
+        h.worker.reset_message_stream("m-vessel")
+        h.worker._queue.join()
+        assert _drain(q) == []  # 終わりの印 (None) を送らない
+
+        h.worker.enqueue(final_text, "p1", message_id="m-vessel", sub_seq=2, is_final=True)
+        h.worker._queue.join()
+        got = _drain(q)
+        assert got[-1] is None  # 最後は必ず終わりの印が届き、待ち続けない
+        assert [len(b) for b in got[:-1]] == ([4800] if final_text else [])
+        # 後から繋いだ購読者にも、捨てた声は流れない
+        late = _drain(audio_stream.subscribe_pcm("m-vessel"))
+        assert [len(b) for b in late[:-1]] == ([4800] if final_text else [])
+
+
+def test_reset_stops_a_long_chunk_on_the_server_speaker(tmp_path):
+    """一文が丸ごと一つの断片で来ても、サーバーのスピーカーは途中で止まる。"""
+    writes: list = []
+    started = threading.Event()
+    calls: list = []
+
+    class _Speaker:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def write(self, data):
+            writes.append(len(data))
+            started.set()
+            time.sleep(0.02)
+
+        def stop(self):
+            calls.append("stop")
+
+        def abort(self):
+            calls.append("abort")
+
+        def close(self):
+            calls.append("close")
+
+    fake_sd = types.ModuleType("sounddevice")
+    fake_sd.OutputStream = _Speaker  # type: ignore[attr-defined]
+    engine = _FakeStreamEngine({"長い独り言。": [(np.zeros(16000 * 60, dtype=np.float32), 16000)]})
+    with _Harness(engine, tmp_path) as h, patch.dict(sys.modules, {"sounddevice": fake_sd}):
+        h.worker._prepare_synthesis.return_value.effective["server_side_playback"] = True
+        h.worker.enqueue("長い独り言。", "p1", message_id="m-speaker", sub_seq=1, is_final=False)
+        assert started.wait(timeout=5.0)
+        h.worker.reset_message_stream("m-speaker")
+        h.worker._queue.join()
+    assert sum(writes) < 16000 * 30
+    assert calls == ["abort", "close"]
 
 
 def test_reset_interrupts_non_streaming_server_side_playback(tmp_path):
@@ -577,109 +777,3 @@ def test_reset_interrupts_non_streaming_server_side_playback(tmp_path):
     assert stopped_count >= 2
     assert [e["event"] for e in events] == ["audio_ready", "audio_preempt", "audio_ready"]
     assert events[2]["data"]["preempt"] is True
-
-
-@pytest.mark.parametrize("engine_kind", ["openai_tts", "elevenlabs", "gemini_tts"])
-def test_cloud_engines_interrupt_blocked_httpx_stream_on_abort(engine_kind):
-    """OpenAI / ElevenLabs / Gemini TTS engines all accept abort_event and wake
-    immediately from blocked httpx.stream() connects and chunk waits."""
-    import base64
-    from contextlib import contextmanager
-    import httpx
-    from tools.speak.engine.elevenlabs import ElevenLabsEngine
-    from tools.speak.engine.gemini_tts import GeminiTTSEngine
-    from tools.speak.engine.openai_tts import OpenAITTSEngine
-
-    pcm_chunk = (np.full(2400, 0.25, dtype=np.float32) * 32767.0).astype(np.int16).tobytes()
-    sse_line = "data: " + json.dumps({
-        "event_type": "step.delta",
-        "delta": {
-            "type": "audio",
-            "data": base64.b64encode(pcm_chunk).decode("ascii"),
-            "sample_rate": 24000,
-        },
-    })
-
-    release_stream = threading.Event()
-    entered_block = threading.Event()
-    closed_stream = threading.Event()
-
-    class _BlockingHttpxResponse:
-        status_code = 200
-        stream = None
-
-        def raise_for_status(self):
-            pass
-
-        def read(self):
-            return b""
-
-        def iter_bytes(self):
-            yield pcm_chunk
-            entered_block.set()
-            release_stream.wait(timeout=10.0)
-            yield pcm_chunk
-
-        def iter_lines(self):
-            yield sse_line
-            yield ""
-            entered_block.set()
-            release_stream.wait(timeout=10.0)
-            yield sse_line
-            yield ""
-
-    @contextmanager
-    def _fake_httpx_stream(*_args, **_kwargs):
-        try:
-            yield _BlockingHttpxResponse()
-        finally:
-            closed_stream.set()
-
-    if engine_kind == "openai_tts":
-        engine = OpenAITTSEngine({"api_key": "sk-test"})
-        params = {"voice": "alloy"}
-    elif engine_kind == "elevenlabs":
-        engine = ElevenLabsEngine({"api_key": "el-test"})
-        params = {"elevenlabs_voice_id": "v-test"}
-    else:
-        engine = GeminiTTSEngine({"api_key": "gm-test"})
-        params = {"gemini_voice_id": "Kore"}
-
-    with patch.object(httpx, "stream", side_effect=_fake_httpx_stream):
-        abort_ev = threading.Event()
-        gen = engine.synthesize_stream("長い独り言。", params=params, abort_event=abort_ev)
-        first = next(gen)
-        assert first.audio.size > 0
-        assert entered_block.wait(timeout=2.0)
-
-        t0 = time.monotonic()
-        abort_ev.set()
-        rest = list(gen)
-        elapsed = time.monotonic() - t0
-        assert rest == []
-        assert elapsed < 1.0
-
-        release_stream.set()
-        assert closed_stream.wait(timeout=2.0)
-
-        # Also test non-streaming synthesize() interrupted BEFORE first chunk arrives
-        release_stream.clear()
-        closed_stream.clear()
-        abort_ev2 = threading.Event()
-
-        @contextmanager
-        def _blocking_connect(*_args, **_kwargs):
-            release_stream.wait(timeout=10.0)
-            try:
-                yield _BlockingHttpxResponse()
-            finally:
-                closed_stream.set()
-
-        with patch.object(httpx, "stream", side_effect=_blocking_connect):
-            threading.Timer(0.1, abort_ev2.set).start()
-            t1 = time.monotonic()
-            res = engine.synthesize("接続待ち。", params=params, abort_event=abort_ev2)
-            assert res is None
-            assert time.monotonic() - t1 < 1.0
-            release_stream.set()
-            assert closed_stream.wait(timeout=2.0)
