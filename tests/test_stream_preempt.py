@@ -1,0 +1,390 @@
+"""Tests for phase stream preemption (commentary -> final_answer) in saiverse-voice-tts.
+
+Covers Entry-Gate acceptance criteria:
+  - Idle _MessageState teardown on worker thread (no commentary audio leakage / reuse)
+  - Cooperative abort_event wakeup during flow-control wait & generator .close()
+  - Stale generation job skipping (streaming & non-streaming)
+  - Non-streaming preempt flag propagation & leak-free cleanup on all terminal paths
+  - speak_hook guard ordering (_enabled / claim_message_voice / auto_speak before reset)
+  - audio_stream version mismatch rejection (?v=OLD -> 404) & lameenc lock safety
+  - regenerate_audio DB fallback preferring final_answer from output_phases
+  - addon.json stop_audio client_action contract (requires_active_tab=False)
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import threading
+import time
+import types
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import pytest
+from fastapi import HTTPException
+
+_PACK_ROOT = Path(__file__).resolve().parent.parent
+if str(_PACK_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PACK_ROOT))
+
+from tools.speak import audio_stream, playback_worker  # noqa: E402
+
+
+def _make_fake_host_modules(events: list, metadata_writes: list):
+    addon_events = types.ModuleType("saiverse.addon_events")
+
+    def emit_addon_event(**kwargs):
+        events.append(kwargs)
+
+    addon_events.emit_addon_event = emit_addon_event
+
+    addon_metadata = types.ModuleType("saiverse.addon_metadata")
+
+    def set_metadata(**kwargs):
+        metadata_writes.append(kwargs)
+
+    addon_metadata.set_metadata = set_metadata
+    return {
+        "saiverse.addon_events": addon_events,
+        "saiverse.addon_metadata": addon_metadata,
+    }
+
+
+def _make_setup(engine, *, streaming: bool = True):
+    return playback_worker._SynthesisSetup(
+        profile={"engine": "fake"},
+        cfg={},
+        effective={
+            "_enabled": True,
+            "auto_speak": True,
+            "streaming": streaming,
+            "server_side_playback": False,
+        },
+        engine_name="fake",
+        engine=engine,
+        params={},
+        ref_audio=None,
+        ref_text=None,
+    )
+
+
+class _FakeStreamEngine:
+    supports_streaming = True
+
+    def __init__(self, chunks_by_text: dict[str, list[tuple[np.ndarray, int]]]):
+        self._chunks_by_text = chunks_by_text
+        self.stream_calls: list[str] = []
+        self.sync_calls: list[str] = []
+        self.closed_generators = 0
+
+    def synthesize_stream(self, text, **_kwargs):
+        self.stream_calls.append(text)
+        chunks = self._chunks_by_text.get(text, [])
+        try:
+            for arr, sr in chunks:
+                yield SimpleNamespace(audio=arr, sample_rate=sr)
+        finally:
+            self.closed_generators += 1
+
+    def synthesize(self, text, **_kwargs):
+        self.sync_calls.append(text)
+        arr, sr = self._chunks_by_text.get(text, [(np.zeros(400, dtype=np.float32), 16000)])[0]
+        return SimpleNamespace(audio=arr, sample_rate=sr, duration_ms=int(len(arr) / sr * 1000))
+
+
+def test_idle_commentary_state_reset_and_final_answer_only_wav(tmp_path):
+    events: list = []
+    meta: list = []
+    host_mods = _make_fake_host_modules(events, meta)
+
+    commentary_audio = np.full(1600, 0.2, dtype=np.float32)  # 100ms @ 16kHz
+    final_audio = np.full(3200, 0.5, dtype=np.float32)       # 200ms @ 16kHz
+    engine = _FakeStreamEngine({
+        "考えるね。": [(commentary_audio, 16000)],
+        "答えだよ！": [(final_audio, 16000)],
+    })
+
+    worker = playback_worker._TTSWorker()
+    with patch.dict(sys.modules, host_mods), \
+         patch.object(worker, "_prepare_synthesis", return_value=_make_setup(engine, streaming=True)), \
+         patch.object(worker, "_apply_pronunciation", side_effect=lambda t, *_: t), \
+         patch.object(playback_worker, "_out_dir", return_value=tmp_path):
+        try:
+            # 1. Commentary sub_seq=1 completes and worker becomes idle with open _MessageState
+            j_comm = worker.enqueue("考えるね。", "p1", message_id="msg-idle-1", pulse_id="pulse-1", sub_seq=1, is_final=False)
+            worker._queue.join()
+            assert "msg-idle-1" in worker._message_states
+            assert audio_stream.has_stream("msg-idle-1", version=j_comm)
+
+            # 2. Phase switches -> reset_message_stream
+            new_gen = worker.reset_message_stream("msg-idle-1", pulse_id="pulse-1")
+            assert new_gen == 1
+            worker._queue.join()
+            # Idle state was torn down cleanly on worker thread AND old stream discarded (404 for ?v=OLD)
+            assert "msg-idle-1" not in worker._message_states
+            assert audio_stream.has_stream("msg-idle-1", version=j_comm) is False
+
+            # 3. Final answer arrives and finishes
+            j_final = worker.enqueue("答えだよ！", "p1", message_id="msg-idle-1", pulse_id="pulse-1", sub_seq=2, is_final=False)
+            worker.enqueue("", "p1", message_id="msg-idle-1", pulse_id="pulse-1", sub_seq=3, is_final=True)
+            worker._queue.join()
+        finally:
+            worker.shutdown()
+            audio_stream.discard_stream("msg-idle-1")
+            audio_stream.discard_pcm_stream("msg-idle-1")
+
+    # Verify event sequence: commentary audio_ready -> audio_preempt -> final audio_ready(preempt=True) -> audio_completed
+    ev_names = [e["event"] for e in events]
+    assert ev_names == ["audio_ready", "audio_preempt", "audio_ready", "audio_completed"]
+    assert events[0]["data"].get("preempt") is None
+    assert events[0]["data"]["audio_stream_url"].endswith(f"?v={j_comm}")
+    assert events[2]["data"]["preempt"] is True
+    assert events[2]["data"]["audio_stream_url"].endswith(f"?v={j_final}")
+    assert j_final != j_comm
+
+    # Saved wav contains ONLY final_answer (3200 frames, NOT 1600 + 3200!)
+    saved_wav = tmp_path / f"{j_final}.wav"
+    assert saved_wav.exists()
+    with wave.open(str(saved_wav), "rb") as wf:
+        assert wf.getnframes() == len(final_audio)
+    # Preempt state must not leak after completion
+    assert "msg-idle-1" not in worker._preempt_next_gen
+    assert engine.sync_calls == []
+
+
+def test_flow_control_wait_wakes_immediately_on_reset_and_closes_generator(tmp_path):
+    events: list = []
+    meta: list = []
+    host_mods = _make_fake_host_modules(events, meta)
+
+    first_chunk_sent = threading.Event()
+    # 10 seconds of audio at 16kHz -> triggers flow-control wait (> 8s high water mark) on chunk 2!
+    big_chunk = np.zeros(16000 * 10, dtype=np.float32)
+
+    class _SlowFlowEngine:
+        supports_streaming = True
+        closed = False
+        sync_called = False
+
+        def synthesize_stream(self, text, **_kwargs):
+            try:
+                yield SimpleNamespace(audio=big_chunk, sample_rate=16000)
+                first_chunk_sent.set()
+                yield SimpleNamespace(audio=big_chunk, sample_rate=16000)
+            finally:
+                self.closed = True
+
+        def synthesize(self, text, **_kwargs):
+            self.sync_called = True
+            raise AssertionError("must not fall back to non-streaming when aborted")
+
+    engine = _SlowFlowEngine()
+    worker = playback_worker._TTSWorker()
+    with patch.dict(sys.modules, host_mods), \
+         patch.object(worker, "_prepare_synthesis", return_value=_make_setup(engine, streaming=True)), \
+         patch.object(worker, "_apply_pronunciation", side_effect=lambda t, *_: t), \
+         patch.object(playback_worker, "_out_dir", return_value=tmp_path):
+        try:
+            worker.enqueue("長い独り言だよ。", "p1", message_id="msg-flow-1", pulse_id="pulse-1", sub_seq=1, is_final=False)
+            assert first_chunk_sent.wait(timeout=3.0)
+            # Give worker a brief moment to enter flow control wait
+            time.sleep(0.05)
+            t0 = time.monotonic()
+            worker.reset_message_stream("msg-flow-1", pulse_id="pulse-1")
+            worker._queue.join()
+            elapsed = time.monotonic() - t0
+        finally:
+            worker.shutdown()
+            audio_stream.discard_stream("msg-flow-1")
+            audio_stream.discard_pcm_stream("msg-flow-1")
+
+    # Flow control would have slept ~7s; abort_event.wait must wake almost immediately
+    assert elapsed < 2.0
+    assert engine.closed is True
+    assert engine.sync_called is False
+    assert all(e["event"] != "audio_unavailable" for e in events)
+    assert "msg-flow-1" not in worker._message_states
+
+
+def test_non_streaming_preempt_flag_and_terminal_cleanup(tmp_path):
+    events: list = []
+    meta: list = []
+    host_mods = _make_fake_host_modules(events, meta)
+
+    engine = _FakeStreamEngine({
+        "最終回答だよ。": [(np.full(1600, 0.3, dtype=np.float32), 16000)],
+        "再生成だよ。": [(np.full(1600, 0.3, dtype=np.float32), 16000)],
+    })
+    engine.supports_streaming = False
+
+    worker = playback_worker._TTSWorker()
+    with patch.dict(sys.modules, host_mods), \
+         patch.object(worker, "_prepare_synthesis", return_value=_make_setup(engine, streaming=False)), \
+         patch.object(worker, "_apply_pronunciation", side_effect=lambda t, *_: t), \
+         patch.object(playback_worker, "_out_dir", return_value=tmp_path):
+        try:
+            worker.reset_message_stream("msg-ns-1", pulse_id="pulse-1")
+            worker.enqueue("最終回答だよ。", "p1", message_id="msg-ns-1", pulse_id="pulse-1", sub_seq=2, is_final=True)
+            worker._queue.join()
+            # Subsequent manual regenerate must NOT inherit preempt=True
+            worker.enqueue("再生成だよ。", "p1", message_id="msg-ns-1")
+            worker._queue.join()
+        finally:
+            worker.shutdown()
+
+    ready_events = [e for e in events if e["event"] == "audio_ready"]
+    assert len(ready_events) == 2
+    assert ready_events[0]["data"].get("preempt") is True
+    assert "preempt" not in ready_events[1]["data"]
+    assert "msg-ns-1" not in worker._preempt_next_gen
+
+
+def test_empty_final_answer_finalize_clears_preempt_state(tmp_path):
+    events: list = []
+    meta: list = []
+    host_mods = _make_fake_host_modules(events, meta)
+
+    worker = playback_worker._TTSWorker()
+    with patch.dict(sys.modules, host_mods), \
+         patch.object(playback_worker, "_out_dir", return_value=tmp_path):
+        try:
+            worker.reset_message_stream("msg-empty-1", pulse_id="pulse-1")
+            worker.enqueue("", "p1", message_id="msg-empty-1", pulse_id="pulse-1", sub_seq=2, is_final=True)
+            worker._queue.join()
+        finally:
+            worker.shutdown()
+
+    assert any(e["event"] == "audio_unavailable" for e in events)
+    assert "msg-empty-1" not in worker._preempt_next_gen
+
+
+def test_audio_stream_version_mismatch_rejects_stale_subscriber():
+    msg_id = "msg-ver-1"
+    try:
+        audio_stream.open_stream(msg_id, 16000, version="v-commentary")
+        assert audio_stream.has_stream(msg_id, version="v-commentary") is True
+        audio_stream.close_stream(msg_id)
+
+        audio_stream.open_stream(msg_id, 16000, version="v-final")
+        assert audio_stream.has_stream(msg_id, version="v-commentary") is False
+        assert audio_stream.subscribe(msg_id, version="v-commentary") is None
+        assert audio_stream.has_stream(msg_id, version="v-final") is True
+        q = audio_stream.subscribe(msg_id, version="v-final")
+        assert q is not None
+
+        # Replacing an unclosed placeholder with a mismatched version sends _SENTINEL to old subscribers
+        placeholder_msg = "msg-ver-placeholder"
+        try:
+            stale_q = audio_stream.subscribe(placeholder_msg, version="v-old")
+            assert stale_q is not None
+            audio_stream.open_stream(placeholder_msg, 16000, version="v-new")
+            assert stale_q.get_nowait() is None
+        finally:
+            audio_stream.discard_stream(placeholder_msg)
+    finally:
+        audio_stream.discard_stream(msg_id)
+
+
+def test_speak_hook_respects_enabled_vessel_and_auto_speak_before_reset():
+    fake_pw = types.ModuleType("tools._loaded.speak.playback_worker")
+    reset_calls: list = []
+    enqueue_calls: list = []
+    no_audio_calls: list = []
+
+    state = {"enabled": True, "claimed": False, "auto_speak": True}
+    fake_pw.get_effective_params = lambda pid: {
+        "_enabled": state["enabled"],
+        "auto_speak": state["auto_speak"],
+    }
+    fake_pw.claim_message_voice = lambda *a, **k: state["claimed"]
+    fake_pw.reset_tts_stream = lambda msg_id, pulse_id=None: reset_calls.append((msg_id, pulse_id))
+    fake_pw.enqueue_tts = lambda *a, **k: enqueue_calls.append((a, k)) or "job-1"
+    fake_pw.notify_no_audio = lambda *a, **k: no_audio_calls.append((a, k))
+
+    fake_cleaner = types.ModuleType("tools._loaded.speak.text_cleaner")
+    fake_cleaner.clean_text_for_tts = lambda t: t
+
+    with patch.dict(sys.modules, {
+        "tools._loaded.speak.playback_worker": fake_pw,
+        "tools._loaded.speak.text_cleaner": fake_cleaner,
+    }):
+        sys.modules.pop("speak_hook", None)
+        import speak_hook
+
+        # 1. Disabled addon -> must NOT reset
+        state.update(enabled=False, claimed=False, auto_speak=True)
+        speak_hook.on_persona_speak("p1", "", "m1", pulse_id="pu1", sub_seq=2, is_final=False, reset_stream=True)
+        assert reset_calls == []
+
+        # 2. Godot Vessel claimed -> must NOT reset
+        state.update(enabled=True, claimed=True, auto_speak=True)
+        speak_hook.on_persona_speak("p1", "", "m1", pulse_id="pu1", sub_seq=2, is_final=False, reset_stream=True)
+        assert reset_calls == []
+
+        # 3. auto_speak=False -> must NOT reset
+        state.update(enabled=True, claimed=False, auto_speak=False)
+        speak_hook.on_persona_speak("p1", "", "m1", pulse_id="pu1", sub_seq=2, is_final=False, reset_stream=True)
+        assert reset_calls == []
+
+        # 4. All checks pass -> reset fires and empty non-final does NOT enqueue
+        state.update(enabled=True, claimed=False, auto_speak=True)
+        speak_hook.on_persona_speak("p1", "", "m1", pulse_id="pu1", sub_seq=2, is_final=False, reset_stream=True)
+        assert reset_calls == [("m1", "pu1")]
+        assert enqueue_calls == []
+
+
+def test_api_routes_stream_version_404_and_regenerate_prefers_final_answer():
+    import api_routes
+
+    enqueued: list = []
+    fake_pw = SimpleNamespace(enqueue_tts=lambda **kwargs: enqueued.append(kwargs) or "job-regen")
+    manager = SimpleNamespace(
+        building_histories={
+            "b1": [
+                {
+                    "message_id": "m-regen-1",
+                    "persona_id": "p1",
+                    "content": "考えるね。\n答えだよ！",
+                    "metadata": {
+                        "output_phases": [
+                            {"phase": "commentary", "text": "考えるね。"},
+                            {"phase": "final_answer", "text": "答えだよ！"},
+                        ]
+                    },
+                }
+            ]
+        }
+    )
+
+    msg_id = "msg-route-ver"
+    try:
+        audio_stream.open_stream(msg_id, 16000, version="v-new")
+        with patch.object(api_routes, "_audio_stream_module", return_value=audio_stream):
+            with pytest.raises(HTTPException) as exc_info:
+                asyncio.run(api_routes.stream_audio(msg_id, v="v-old", manager=manager))
+            assert exc_info.value.status_code == 404
+
+            resp = asyncio.run(api_routes.stream_audio(msg_id, v="v-new", manager=manager))
+            assert resp.media_type == "audio/mpeg"
+    finally:
+        audio_stream.discard_stream(msg_id)
+
+    with patch.object(api_routes, "_playback_worker_module", return_value=fake_pw):
+        res = asyncio.run(api_routes.regenerate_audio({"message_id": "m-regen-1"}, manager=manager))
+    assert res["source"] == "history"
+    assert enqueued == [{"text": "答えだよ！", "persona_id": "p1", "message_id": "m-regen-1"}]
+
+
+def test_addon_manifest_declares_stop_audio_client_action():
+    manifest = json.loads((_PACK_ROOT / "addon.json").read_text(encoding="utf-8"))
+    actions = manifest["ui_extensions"]["client_actions"]
+    stop_action = next((a for a in actions if a.get("action") == "stop_audio"), None)
+    assert stop_action is not None
+    assert stop_action["event"] == "audio_preempt"
+    assert stop_action["requires_active_tab"] is False
+    assert stop_action["requires_enabled_param"] == "client_side_playback"
+    assert "on_failure_endpoint" not in stop_action
