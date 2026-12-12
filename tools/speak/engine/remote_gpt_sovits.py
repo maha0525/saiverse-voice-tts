@@ -47,6 +47,25 @@ STREAM_PROTOCOL = 2
 _EOF = object()  # reader スレッドが応答本文の終わりを伝える番兵
 
 
+class _PostRequestError:
+    """Wrapper to carry a requests.RequestException back from the reader thread."""
+
+    __slots__ = ("exc",)
+
+    def __init__(self, exc: requests.RequestException):
+        self.exc = exc
+
+
+class _PostStatusError:
+    """Wrapper to carry an HTTP >= 400 error status back from the reader thread."""
+
+    __slots__ = ("status_code", "reason")
+
+    def __init__(self, status_code: int, reason: str):
+        self.status_code = status_code
+        self.reason = reason
+
+
 class RemoteGPTSoVITSEngine(TTSEngine):
     name = "gpt_sovits"
     # Protocol-2 servers stream chunks as they are synthesized; older servers
@@ -258,6 +277,44 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             duration_ms=int(len(audio) / sample_rate * 1000),
         )
 
+    def _synthesize_wav_cancellable(
+        self,
+        profile_id: str,
+        text: str,
+        abort_event: threading.Event,
+    ) -> Optional[SynthesisResult]:
+        """Run protocol-1 full-WAV POST on a background thread so ``abort_event``
+        can interrupt slow synthesis without waiting for the socket timeout.
+        """
+        result_q: "queue.Queue[Tuple[bool, Any]]" = queue.Queue(maxsize=1)
+
+        def _worker() -> None:
+            try:
+                result_q.put((True, self._synthesize_wav(profile_id, text)))
+            except BaseException as exc:
+                result_q.put((False, exc))
+
+        threading.Thread(
+            target=_worker, name="voice-tts-remote-wav", daemon=True,
+        ).start()
+        deadline = time.monotonic() + self.timeout_sec + 5
+        while True:
+            if abort_event.is_set():
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"remote GPT-SoVITS sent no data for {self.timeout_sec + 5:.0f}s"
+                )
+            try:
+                ok, payload = result_q.get(timeout=min(0.05, remaining))
+                break
+            except queue.Empty:
+                continue
+        if ok:
+            return payload
+        raise payload
+
     # -- protocol 2: params + streamed frames ----------------------------
 
     @staticmethod
@@ -295,46 +352,71 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             "params": {k: v for k, v in params.items() if k != "persona_id"},
             "stream": True,
         }
-        try:
-            response = self._http.post(
-                f"{self.base_url}/synthesize", json=body, timeout=self.timeout_sec, stream=True,
-            )
-        except requests.RequestException as exc:
-            LOGGER.error("remote GPT-SoVITS POST /synthesize failed: %s", exc)
-            raise RuntimeError(f"remote GPT-SoVITS POST /synthesize failed: {exc}") from exc
-        reader_thread: Optional[threading.Thread] = None
+        frames: "queue.Queue[Any]" = queue.Queue()
         close_on_reader_exit = threading.Event()
-        close_lock = threading.Lock()
-        response_closed = False
+        response_lock = threading.Lock()
+        response_holder: Dict[str, Any] = {"response": None, "closed": False}
 
         def _close_response_once() -> None:
-            nonlocal response_closed
-            with close_lock:
-                if response_closed:
+            with response_lock:
+                resp = response_holder["response"]
+                if resp is None or response_holder["closed"]:
                     return
-                response_closed = True
+                response_holder["closed"] = True
             try:
-                response.close()
+                resp.close()
             except Exception:
                 pass
 
-        try:
-            if response.status_code >= 400:
-                reason = self._error_reason(response)
-                suffix = f": {reason}" if reason else ""
-                raise RuntimeError(
-                    f"remote GPT-SoVITS POST /synthesize failed: HTTP {response.status_code}{suffix}"
+        def _post_and_read() -> None:
+            try:
+                response = self._http.post(
+                    f"{self.base_url}/synthesize",
+                    json=body,
+                    timeout=self.timeout_sec,
+                    stream=True,
                 )
-            frames: "queue.Queue[Any]" = queue.Queue()
-            reader_thread = threading.Thread(
-                target=_read_frames,
-                args=(response.raw, frames, close_on_reader_exit, _close_response_once),
-                name="voice-tts-remote-reader",
-                daemon=True,
+            except requests.RequestException as exc:
+                frames.put(_PostRequestError(exc))
+                return
+            except Exception as exc:
+                frames.put(exc)
+                return
+
+            with response_lock:
+                response_holder["response"] = response
+                already_aborted = close_on_reader_exit.is_set()
+            if already_aborted:
+                _shutdown_response_socket(response)
+                _close_response_once()
+                return
+
+            if response.status_code >= 400:
+                try:
+                    reason = self._error_reason(response)
+                except Exception as exc:
+                    frames.put(exc)
+                else:
+                    frames.put(_PostStatusError(response.status_code, reason))
+                finally:
+                    _close_response_once()
+                return
+
+            _read_frames(
+                response.raw, frames, close_on_reader_exit, _close_response_once,
             )
-            reader_thread.start()
+
+        reader_thread = threading.Thread(
+            target=_post_and_read,
+            name="voice-tts-remote-reader",
+            daemon=True,
+        )
+        reader_thread.start()
+
+        try:
             # The reader's socket read times out after timeout_sec without data;
-            # this wait only backs that up.
+            # this wait only backs that up (covers both initial POST header wait
+            # and inter-frame gaps).
             backstop = self.timeout_sec + 5
             while True:
                 if abort_event is None:
@@ -359,6 +441,17 @@ class RemoteGPTSoVITSEngine(TTSEngine):
                             break
                         except queue.Empty:
                             continue
+                if isinstance(item, _PostRequestError):
+                    LOGGER.error("remote GPT-SoVITS POST /synthesize failed: %s", item.exc)
+                    raise RuntimeError(
+                        f"remote GPT-SoVITS POST /synthesize failed: {item.exc}"
+                    ) from item.exc
+                if isinstance(item, _PostStatusError):
+                    suffix = f": {item.reason}" if item.reason else ""
+                    raise RuntimeError(
+                        f"remote GPT-SoVITS POST /synthesize failed: "
+                        f"HTTP {item.status_code}{suffix}"
+                    )
                 if item is _EOF:
                     raise RuntimeError("remote GPT-SoVITS closed the stream before its end")
                 if isinstance(item, BaseException):
@@ -375,14 +468,16 @@ class RemoteGPTSoVITSEngine(TTSEngine):
                 else:  # end
                     return
         finally:
-            if reader_thread is not None and reader_thread.is_alive():
+            if reader_thread.is_alive():
                 # Interrupt the socket without calling response.close() while
-                # _read_frames holds BufferedReader's internal lock: calling
-                # response.close() synchronously here can block until the socket
-                # timeout expires (up to 120s). Hand off response.close() to the
-                # reader's finally block once the blocked read unwinds.
+                # the reader thread is waiting on HTTP headers or holds
+                # BufferedReader's internal lock. Hand off response.close() to
+                # the reader thread once the blocked call unwinds.
                 close_on_reader_exit.set()
-                _shutdown_response_socket(response)
+                with response_lock:
+                    resp = response_holder["response"]
+                if resp is not None:
+                    _shutdown_response_socket(resp)
                 reader_thread.join(timeout=0.05)
                 if not reader_thread.is_alive():
                     _close_response_once()
@@ -438,7 +533,14 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             if abort_event is not None and abort_event.is_set():
                 return
             if protocol < STREAM_PROTOCOL:
-                result = self._synthesize_wav(profile_id, text)
+                if abort_event is None:
+                    result = self._synthesize_wav(profile_id, text)
+                else:
+                    result = self._synthesize_wav_cancellable(
+                        profile_id, text, abort_event,
+                    )
+                    if result is None:
+                        return
                 yield SynthesisChunk(audio=result.audio, sample_rate=result.sample_rate)
                 return
             chunks = self._stream_chunks(

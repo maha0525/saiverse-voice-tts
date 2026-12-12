@@ -753,6 +753,80 @@ class RemoteServerEndToEndTests(unittest.TestCase):
             self.assertTrue(close_called.wait(timeout=2.0))
             self.assertEqual(close_count, 1)
 
+    def test_abort_event_interrupts_initial_post_before_headers(self):
+        """Preemption arriving before HTTP headers return (slow first chunk on server)
+        aborts immediately instead of blocking until the first chunk or timeout."""
+        # Pre-warm /health + profile so the POST /synthesize call itself is under test.
+        self.assertEqual(len(list(self._stream("warmup"))), 3)
+
+        client = RemoteGPTSoVITSEngine({
+            "gpt_sovits_remote_url": self.srv.url, "gpt_sovits_remote_timeout_sec": 10,
+        })
+        self.addCleanup(client.close)
+        # Prime protocol + profile on this client as well
+        self.assertEqual(len(list(client.synthesize_stream(
+            "warmup2", str(self.ref), "参照音声です", {"persona_id": "persona_1"},
+        ))), 3)
+
+        # Make the server block 3.0s BEFORE yielding chunk 0 (so HTTP headers don't arrive yet).
+        self.engine.delay = 3.0
+        try:
+            abort_ev = threading.Event()
+            threading.Timer(0.15, abort_ev.set).start()
+            t0 = time.monotonic()
+            got = list(client.synthesize_stream(
+                "slow-first-chunk", str(self.ref), "参照音声です",
+                {"persona_id": "persona_1"},
+                abort_event=abort_ev,
+            ))
+            elapsed = time.monotonic() - t0
+            self.assertEqual(got, [])
+            self.assertLess(elapsed, 1.0)
+        finally:
+            self.engine.delay = 0.0
+
+    def test_abort_during_post_closes_late_arriving_response_once(self):
+        """When abort_event fires while _http.post() is still blocked, the late response
+        is closed cleanly by the background thread without leaking."""
+        release_post = threading.Event()
+        closed_ev = threading.Event()
+        close_count = 0
+
+        class _LateResponse:
+            status_code = 200
+            raw = io.BytesIO(b"")
+
+            def close(self):
+                nonlocal close_count
+                close_count += 1
+                closed_ev.set()
+
+        def blocking_post(*_args, **_kwargs):
+            release_post.wait(timeout=5.0)
+            return _LateResponse()
+
+        mock_http = MagicMock()
+        mock_http.get.return_value = _response(body={"ok": True, "engine": "gpt_sovits", "protocol": 2})
+        mock_http.post.side_effect = blocking_post
+        with patch("requests.Session", return_value=mock_http):
+            eng = RemoteGPTSoVITSEngine({
+                "gpt_sovits_remote_url": "http://tts.invalid",
+                "gpt_sovits_remote_timeout_sec": 10,
+            })
+            abort_ev = threading.Event()
+            threading.Timer(0.1, abort_ev.set).start()
+            t0 = time.monotonic()
+            got = list(eng.synthesize_stream(
+                "commentary", params={"persona_id": "synthetic"}, abort_event=abort_ev,
+            ))
+            self.assertEqual(got, [])
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertFalse(closed_ev.is_set())
+
+            release_post.set()
+            self.assertTrue(closed_ev.wait(timeout=2.0))
+            self.assertEqual(close_count, 1)
+
     def test_timeout_is_the_longest_gap_between_data(self):
         client = RemoteGPTSoVITSEngine({
             "gpt_sovits_remote_url": self.srv.url, "gpt_sovits_remote_timeout_sec": 1,
