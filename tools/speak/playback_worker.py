@@ -710,7 +710,12 @@ class _TTSWorker:
         return new_gen
 
     def _process_reset(self, job: _ResetJob) -> None:
-        """Worker-thread teardown for an idle older-generation ``_MessageState``."""
+        """打ち切られた声の残りを捨てる (ワーカースレッドで動く)。
+
+        一文が失敗すると ``_MessageState`` は消えるが、先に流した声は配信に残って
+        いる。state の有無によらず配信側も捨てる。次の声の依頼は必ずこの後に並ぶ
+        ので、次の声を捨てることはない。
+        """
         state = self._message_states.get(job.message_id)
         if state is not None and state.generation < job.generation:
             LOGGER.debug(
@@ -718,6 +723,8 @@ class _TTSWorker:
                 job.message_id, state.generation, job.generation,
             )
             self._teardown_message_state(state, job.message_id, preempted=True)
+        audio_stream.discard_stream(job.message_id, only_closed=True)
+        audio_stream.rewind_pcm_stream(job.message_id)
 
     def _load_config(self) -> Dict[str, Any]:
         if self._config_loaded:

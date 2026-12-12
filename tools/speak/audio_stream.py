@@ -311,16 +311,22 @@ def has_stream(message_id: str, version: Optional[str] = None) -> bool:
         return True
 
 
-def discard_stream(message_id: str) -> None:
+def discard_stream(message_id: str, only_closed: bool = False) -> None:
     """Remove a stream context from the registry (after all consumers drained).
 
     Called by the final consumer or by a cleanup task when the stream is no
     longer needed. Kept separate from ``close_stream`` so that late joiners
     can still replay a recently-finished stream.
+
+    ``only_closed=True`` leaves an open stream (including a placeholder whose
+    consumers are still waiting for ``open_stream``) untouched.
     """
     if not message_id:
         return
     with _STREAMS_LOCK:
+        ctx = _STREAMS.get(str(message_id))
+        if ctx is None or (only_closed and not ctx.closed):
+            return
         _STREAMS.pop(str(message_id), None)
 
 

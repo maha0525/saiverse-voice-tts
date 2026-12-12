@@ -714,6 +714,28 @@ def test_physical_vessel_survives_a_failed_sentence(
     assert [len(b) for b in got] == expected
 
 
+def test_reset_drops_the_old_voice_even_after_a_failed_sentence(tmp_path):
+    """途中経過の一文が失敗して state が消えていても、先に流した古い声を残さない。"""
+    engine = _FailingEngine({
+        "考えるね。": [(np.full(1600, 0.2, dtype=np.float32), 16000)],
+        "答えだよ！": [(np.full(2400, 0.5, dtype=np.float32), 16000)],
+    })
+    with _Harness(engine, tmp_path) as h:
+        pending = audio_stream.subscribe_pcm("m-stale")  # まだ一つも受け取っていない購読者
+        j_old = h.worker.enqueue("考えるね。", "p1", message_id="m-stale", sub_seq=1, is_final=False)
+        h.worker.enqueue("失敗する文。", "p1", message_id="m-stale", sub_seq=2, is_final=False)
+        h.worker._queue.join()
+        assert "m-stale" not in h.worker._message_states
+        h.worker.reset_message_stream("m-stale")
+        h.worker._queue.join()
+        assert audio_stream.has_stream("m-stale", version=j_old) is False  # 古い URL は 404
+        h.worker.enqueue("答えだよ！", "p1", message_id="m-stale", sub_seq=3, is_final=True)
+        h.worker._queue.join()
+        late = audio_stream.subscribe_pcm("m-stale")
+        for q in (pending, late):
+            assert [b and len(b) for b in _drain(q)] == [4800, None]
+
+
 def test_enqueue_does_not_wait_for_a_notice_being_written(tmp_path):
     """知らせの DB への書き込みが長引いても、依頼の受け付け (再生成の API など) は止まらない。"""
     engine = _FakeStreamEngine({"考えるね。": [(np.full(1600, 0.2, dtype=np.float32), 16000)]})
