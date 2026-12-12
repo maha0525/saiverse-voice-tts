@@ -66,6 +66,10 @@ class _PostStatusError:
         self.reason = reason
 
 
+class _RequestAborted(Exception):
+    """Internal signal raised when ``abort_event`` cancels a remote HTTP call."""
+
+
 class RemoteGPTSoVITSEngine(TTSEngine):
     name = "gpt_sovits"
     # Protocol-2 servers stream chunks as they are synthesized; older servers
@@ -98,11 +102,79 @@ class RemoteGPTSoVITSEngine(TTSEngine):
         self._warned_old_protocol = False
         LOGGER.debug("remote GPT-SoVITS engine initialized (timeout=%.1fs)", self.timeout_sec)
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
+    def _run_cancellable_call(
+        self,
+        call_fn: Callable[[], requests.Response],
+        abort_event: Optional[threading.Event],
+    ) -> requests.Response:
+        """Execute a synchronous ``requests`` call, interrupting wait on ``abort_event``."""
+        if abort_event is None:
+            return call_fn()
+        if abort_event.is_set():
+            raise _RequestAborted()
+        result_q: "queue.Queue[Tuple[bool, Any]]" = queue.Queue(maxsize=1)
+        state_lock = threading.Lock()
+        aborted = False
+
+        def _worker() -> None:
+            try:
+                resp = call_fn()
+            except BaseException as exc:
+                result_q.put((False, exc))
+                return
+            with state_lock:
+                should_close = aborted
+                if not should_close:
+                    result_q.put((True, resp))
+            if should_close:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+        threading.Thread(
+            target=_worker, name="voice-tts-remote-req", daemon=True,
+        ).start()
+        deadline = time.monotonic() + self.timeout_sec + 5
+        while True:
+            if abort_event.is_set():
+                with state_lock:
+                    aborted = True
+                    try:
+                        ok, payload = result_q.get_nowait()
+                    except queue.Empty:
+                        ok, payload = False, None
+                if ok and payload is not None:
+                    try:
+                        payload.close()
+                    except Exception:
+                        pass
+                raise _RequestAborted()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                with state_lock:
+                    aborted = True
+                raise requests.Timeout(
+                    f"remote GPT-SoVITS request did not finish within {self.timeout_sec + 5:.0f}s"
+                )
+            try:
+                ok, payload = result_q.get(timeout=min(0.05, remaining))
+                break
+            except queue.Empty:
+                continue
+        if ok:
+            return payload
+        raise payload
+
+    def _request_with_call(
+        self,
+        method: str,
+        path: str,
+        call_fn: Callable[[], requests.Response],
+        abort_event: Optional[threading.Event] = None,
+    ) -> requests.Response:
         try:
-            response = getattr(self._http, method)(
-                f"{self.base_url}{path}", timeout=self.timeout_sec, **kwargs,
-            )
+            response = self._run_cancellable_call(call_fn, abort_event)
             # A missing profile is the only non-success HTTP response that is
             # part of the protocol, rather than a failed request.
             if method == "get" and path.startswith("/profiles/") and response.status_code == 404:
@@ -121,6 +193,23 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             LOGGER.error("remote GPT-SoVITS %s %s failed: %s", method.upper(), path, exc)
             raise RuntimeError(f"remote GPT-SoVITS {method.upper()} {path} failed: {exc}") from exc
 
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        abort_event: Optional[threading.Event] = None,
+        **kwargs: Any,
+    ) -> requests.Response:
+        return self._request_with_call(
+            method,
+            path,
+            lambda: getattr(self._http, method)(
+                f"{self.base_url}{path}", timeout=self.timeout_sec, **kwargs,
+            ),
+            abort_event=abort_event,
+        )
+
     @staticmethod
     def _json(response: requests.Response) -> Dict[str, Any]:
         try:
@@ -131,9 +220,11 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             raise RuntimeError("remote GPT-SoVITS returned a non-object JSON response")
         return body
 
-    def health(self) -> Dict[str, Any]:
+    def health(
+        self, abort_event: Optional[threading.Event] = None
+    ) -> Dict[str, Any]:
         try:
-            body = self._json(self._request("get", "/health"))
+            body = self._json(self._request("get", "/health", abort_event=abort_event))
             if body.get("ok") is not True:
                 raise RuntimeError("remote GPT-SoVITS server is not ready")
             return body
@@ -141,7 +232,13 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             LOGGER.error("remote GPT-SoVITS health check failed")
             raise
 
-    def _ensure_profile(self, profile_id: str, ref_audio: str, ref_text: str) -> None:
+    def _ensure_profile(
+        self,
+        profile_id: str,
+        ref_audio: str,
+        ref_text: str,
+        abort_event: Optional[threading.Event] = None,
+    ) -> None:
         """Make the server's profile match the local reference audio/text.
 
         The local persona settings are the source of truth: the profile is
@@ -162,7 +259,7 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             return
 
         path = f"/profiles/{quote(profile_id, safe='')}"
-        response = self._request("get", path)
+        response = self._request("get", path, abort_event=abort_event)
         server_text: Optional[str] = None
         exists = False
         if response.status_code != 404:
@@ -189,15 +286,22 @@ class RemoteGPTSoVITSEngine(TTSEngine):
                 "server's existing profile=%s as is", audio_path, profile_id,
             )
             return
-        with audio_path.open("rb") as handle:
-            response = self._request(
-                "put", path,
-                files={"ref_audio": (
-                    audio_path.name, handle,
-                    mimetypes.guess_type(str(audio_path))[0] or "application/octet-stream",
-                )},
-                data={"ref_text": ref_text},
-            )
+
+        def _upload_profile() -> requests.Response:
+            with audio_path.open("rb") as handle:
+                return self._http.put(
+                    f"{self.base_url}{path}",
+                    timeout=self.timeout_sec,
+                    files={"ref_audio": (
+                        audio_path.name, handle,
+                        mimetypes.guess_type(str(audio_path))[0] or "application/octet-stream",
+                    )},
+                    data={"ref_text": ref_text},
+                )
+
+        response = self._request_with_call(
+            "put", path, _upload_profile, abort_event=abort_event,
+        )
         if self._json(response).get("ok") is not True:
             raise RuntimeError("remote GPT-SoVITS rejected the reference profile")
         if signature is not None:
@@ -215,13 +319,15 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             or self.config.get("persona_id") or ""
         ).strip()
 
-    def _server_protocol(self) -> int:
+    def _server_protocol(
+        self, abort_event: Optional[threading.Event] = None
+    ) -> int:
         """The server's protocol from /health, checked once until a synthesis fails.
 
         A /health that cannot be read fails the request (RuntimeError).
         """
         if self._protocol is None:
-            raw = self.health().get("protocol")
+            raw = self.health(abort_event=abort_event).get("protocol")
             protocol = raw if isinstance(raw, int) and not isinstance(raw, bool) else 1
             if protocol < STREAM_PROTOCOL and not self._warned_old_protocol:
                 self._warned_old_protocol = True
@@ -234,12 +340,20 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             self._protocol = protocol
         return self._protocol
 
-    def _prepare(self, profile_id: str, ref_audio: Optional[str], ref_text: Optional[str]) -> int:
+    def _prepare(
+        self,
+        profile_id: str,
+        ref_audio: Optional[str],
+        ref_text: Optional[str],
+        abort_event: Optional[threading.Event] = None,
+    ) -> int:
         if not profile_id:
             raise RuntimeError("remote GPT-SoVITS requires persona_id or a configured profile_id")
-        protocol = self._server_protocol()
+        protocol = self._server_protocol(abort_event=abort_event)
         if ref_audio and ref_text:
-            self._ensure_profile(profile_id, ref_audio, ref_text)
+            self._ensure_profile(
+                profile_id, ref_audio, ref_text, abort_event=abort_event,
+            )
         return protocol
 
     def _forget(self, profile_id: str) -> None:
@@ -261,9 +375,17 @@ class RemoteGPTSoVITSEngine(TTSEngine):
 
     # -- old servers: one complete WAV -----------------------------------
 
-    def _synthesize_wav(self, profile_id: str, text: str) -> SynthesisResult:
+    def _synthesize_wav(
+        self,
+        profile_id: str,
+        text: str,
+        abort_event: Optional[threading.Event] = None,
+    ) -> SynthesisResult:
         response = self._request(
-            "post", "/synthesize", json={"profile_id": profile_id, "text": text},
+            "post",
+            "/synthesize",
+            abort_event=abort_event,
+            json={"profile_id": profile_id, "text": text},
         )
         with sf.SoundFile(io.BytesIO(response.content)) as wav:
             if wav.format not in {"WAV", "WAVEX"} or wav.frames == 0:
@@ -276,44 +398,6 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             audio=audio, sample_rate=sample_rate,
             duration_ms=int(len(audio) / sample_rate * 1000),
         )
-
-    def _synthesize_wav_cancellable(
-        self,
-        profile_id: str,
-        text: str,
-        abort_event: threading.Event,
-    ) -> Optional[SynthesisResult]:
-        """Run protocol-1 full-WAV POST on a background thread so ``abort_event``
-        can interrupt slow synthesis without waiting for the socket timeout.
-        """
-        result_q: "queue.Queue[Tuple[bool, Any]]" = queue.Queue(maxsize=1)
-
-        def _worker() -> None:
-            try:
-                result_q.put((True, self._synthesize_wav(profile_id, text)))
-            except BaseException as exc:
-                result_q.put((False, exc))
-
-        threading.Thread(
-            target=_worker, name="voice-tts-remote-wav", daemon=True,
-        ).start()
-        deadline = time.monotonic() + self.timeout_sec + 5
-        while True:
-            if abort_event.is_set():
-                return None
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RuntimeError(
-                    f"remote GPT-SoVITS sent no data for {self.timeout_sec + 5:.0f}s"
-                )
-            try:
-                ok, payload = result_q.get(timeout=min(0.05, remaining))
-                break
-            except queue.Empty:
-                continue
-        if ok:
-            return payload
-        raise payload
 
     # -- protocol 2: params + streamed frames ----------------------------
 
@@ -500,7 +584,9 @@ class RemoteGPTSoVITSEngine(TTSEngine):
         try:
             if abort_event is not None and abort_event.is_set():
                 return None  # type: ignore[return-value]
-            protocol = self._prepare(profile_id, ref_audio, ref_text)
+            protocol = self._prepare(
+                profile_id, ref_audio, ref_text, abort_event=abort_event,
+            )
             if abort_event is not None and abort_event.is_set():
                 return None  # type: ignore[return-value]
             if protocol >= STREAM_PROTOCOL:
@@ -513,15 +599,11 @@ class RemoteGPTSoVITSEngine(TTSEngine):
                     return None  # type: ignore[return-value]
                 result = _join(chunks)
             else:
-                if abort_event is None:
-                    result = self._synthesize_wav(profile_id, text)
-                else:
-                    maybe_result = self._synthesize_wav_cancellable(
-                        profile_id, text, abort_event,
-                    )
-                    if maybe_result is None:
-                        return None  # type: ignore[return-value]
-                    result = maybe_result
+                result = self._synthesize_wav(
+                    profile_id, text, abort_event=abort_event,
+                )
+        except _RequestAborted:
+            return None  # type: ignore[return-value]
         except (OSError, ValueError, sf.SoundFileError) as exc:
             raise self._file_failure(profile_id, exc) from exc
         except RuntimeError as exc:
@@ -547,18 +629,15 @@ class RemoteGPTSoVITSEngine(TTSEngine):
         try:
             if abort_event is not None and abort_event.is_set():
                 return
-            protocol = self._prepare(profile_id, ref_audio, ref_text)
+            protocol = self._prepare(
+                profile_id, ref_audio, ref_text, abort_event=abort_event,
+            )
             if abort_event is not None and abort_event.is_set():
                 return
             if protocol < STREAM_PROTOCOL:
-                if abort_event is None:
-                    result = self._synthesize_wav(profile_id, text)
-                else:
-                    result = self._synthesize_wav_cancellable(
-                        profile_id, text, abort_event,
-                    )
-                    if result is None:
-                        return
+                result = self._synthesize_wav(
+                    profile_id, text, abort_event=abort_event,
+                )
                 yield SynthesisChunk(audio=result.audio, sample_rate=result.sample_rate)
                 return
             chunks = self._stream_chunks(
@@ -566,6 +645,8 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             )
             for audio, sample_rate in chunks:
                 yield SynthesisChunk(audio=audio, sample_rate=sample_rate)
+        except _RequestAborted:
+            return
         except (OSError, ValueError, sf.SoundFileError) as exc:
             raise self._file_failure(profile_id, exc) from exc
         except RuntimeError as exc:

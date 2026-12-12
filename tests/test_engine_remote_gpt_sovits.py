@@ -827,6 +827,91 @@ class RemoteServerEndToEndTests(unittest.TestCase):
             self.assertTrue(closed_ev.wait(timeout=2.0))
             self.assertEqual(close_count, 1)
 
+    def test_abort_interrupts_prepare_health_and_profile_upload(self):
+        """abort_event cancels slow /health or profile GET/PUT during _prepare() in both
+        synthesize_stream() and synthesize(), without leaking late responses or file handles."""
+        # 1. Slow /health during synthesize_stream
+        release_health = threading.Event()
+        health_closed = threading.Event()
+
+        class _ClosableResp:
+            status_code = 200
+            _content = b'{"ok": true, "protocol": 2}'
+
+            def json(self):
+                return {"ok": True, "protocol": 2}
+
+            def close(self):
+                health_closed.set()
+
+        def slow_health(*_args, **_kwargs):
+            release_health.wait(timeout=5.0)
+            return _ClosableResp()
+
+        mock_http = MagicMock()
+        mock_http.get.side_effect = slow_health
+        with patch("requests.Session", return_value=mock_http):
+            eng = RemoteGPTSoVITSEngine({
+                "gpt_sovits_remote_url": "http://tts.invalid",
+                "gpt_sovits_remote_timeout_sec": 10,
+            })
+            ev = threading.Event()
+            threading.Timer(0.1, ev.set).start()
+            t0 = time.monotonic()
+            got = list(eng.synthesize_stream(
+                "commentary", str(self.ref), "参照音声です",
+                {"persona_id": "p1"}, abort_event=ev,
+            ))
+            self.assertEqual(got, [])
+            self.assertLess(time.monotonic() - t0, 1.0)
+            release_health.set()
+            self.assertTrue(health_closed.wait(timeout=2.0))
+
+        # 2. Slow PUT /profiles/... during non-streaming synthesize()
+        release_put = threading.Event()
+        put_closed = threading.Event()
+        handle_readable_inside_put = []
+
+        class _PutResp:
+            status_code = 200
+
+            def json(self):
+                return {"ok": True}
+
+            def close(self):
+                put_closed.set()
+
+        def slow_put(*_args, **kwargs):
+            release_put.wait(timeout=5.0)
+            # File handle must STILL be open inside PUT even after caller aborted!
+            handle_readable_inside_put.append(len(kwargs["files"]["ref_audio"][1].read()) > 0)
+            return _PutResp()
+
+        mock_http2 = MagicMock()
+        mock_http2.get.side_effect = lambda url, **_kw: (
+            _response(body={"ok": True, "protocol": 2})
+            if url.endswith("/health")
+            else _response(404)
+        )
+        mock_http2.put.side_effect = slow_put
+        with patch("requests.Session", return_value=mock_http2):
+            eng2 = RemoteGPTSoVITSEngine({
+                "gpt_sovits_remote_url": "http://tts.invalid",
+                "gpt_sovits_remote_timeout_sec": 10,
+            })
+            ev2 = threading.Event()
+            threading.Timer(0.1, ev2.set).start()
+            t1 = time.monotonic()
+            res = eng2.synthesize(
+                "commentary", str(self.ref), "参照音声です",
+                {"persona_id": "p1"}, abort_event=ev2,
+            )
+            self.assertIsNone(res)
+            self.assertLess(time.monotonic() - t1, 1.0)
+            release_put.set()
+            self.assertTrue(put_closed.wait(timeout=2.0))
+            self.assertEqual(handle_readable_inside_put, [True])
+
     def test_timeout_is_the_longest_gap_between_data(self):
         client = RemoteGPTSoVITSEngine({
             "gpt_sovits_remote_url": self.srv.url, "gpt_sovits_remote_timeout_sec": 1,
