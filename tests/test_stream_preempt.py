@@ -668,6 +668,74 @@ def test_physical_vessel_hears_the_final_answer_on_its_single_subscription(tmp_p
         assert [len(b) for b in late[:-1]] == ([4800] if final_text else [])
 
 
+class _FailingEngine(_FakeStreamEngine):
+    """"失敗する文。" だけ、最初の音の前に失敗するエンジン。"""
+
+    def synthesize_stream(self, text, **kwargs):
+        if text == "失敗する文。":
+            raise RuntimeError("engine failure")
+        return super().synthesize_stream(text, **kwargs)
+
+    def synthesize(self, text, **kwargs):
+        if text == "失敗する文。":
+            raise RuntimeError("engine failure")
+        return super().synthesize(text, **kwargs)
+
+
+@pytest.mark.parametrize("sentences, reset_before_last, expected", [
+    # 途中経過の一文が失敗しても、切り替えの後の最終回答が同じ購読に届く
+    (["考えるね。", "失敗する文。", "答えだよ！"], True, [3200, 4800]),
+    # 切り替えが無いときも、失敗した文の続きが届く
+    (["考えるね。", "失敗する文。", "答えだよ！"], False, [3200, 4800]),
+    # 声が一度も出なくても、終わりの印は届く
+    (["失敗する文。"], False, []),
+    (["失敗する文。", "失敗する文。"], True, []),
+])
+def test_physical_vessel_survives_a_failed_sentence(
+    tmp_path, sentences, reset_before_last, expected,
+):
+    engine = _FailingEngine({
+        "考えるね。": [(np.full(1600, 0.2, dtype=np.float32), 16000)],
+        "答えだよ！": [(np.full(2400, 0.5, dtype=np.float32), 16000)],
+    })
+    got = []
+    with _Harness(engine, tmp_path) as h:
+        q = audio_stream.subscribe_pcm("m-fail")
+        for seq, text in enumerate(sentences, 1):
+            if reset_before_last and seq == len(sentences):
+                h.worker.reset_message_stream("m-fail")
+            h.worker.enqueue(text, "p1", message_id="m-fail", sub_seq=seq, is_final=False)
+            h.worker._queue.join()
+            got += _drain(q)
+        assert None not in got
+        h.worker.enqueue("", "p1", message_id="m-fail", sub_seq=99, is_final=True)
+        h.worker._queue.join()
+        assert _drain(q) == [None]
+    assert [len(b) for b in got] == expected
+
+
+def test_enqueue_does_not_wait_for_a_notice_being_written(tmp_path):
+    """知らせの DB への書き込みが長引いても、依頼の受け付け (再生成の API など) は止まらない。"""
+    engine = _FakeStreamEngine({"考えるね。": [(np.full(1600, 0.2, dtype=np.float32), 16000)]})
+    writing, release = threading.Event(), threading.Event()
+    with _Harness(engine, tmp_path) as h:
+        def slow_write(**_kwargs):
+            writing.set()
+            assert release.wait(timeout=10.0)
+
+        with patch.object(sys.modules["saiverse.addon_metadata"], "set_metadata", slow_write):
+            h.worker.enqueue("考えるね。", "p1", message_id="m-db", sub_seq=1, is_final=True)
+            assert writing.wait(timeout=5.0)
+            other = threading.Thread(
+                target=h.worker.enqueue, args=("考えるね。", "p1"), kwargs={"message_id": "m-db"})
+            other.start()
+            other.join(timeout=2.0)
+            blocked = other.is_alive()
+            release.set()
+            h.worker._queue.join()
+    assert not blocked
+
+
 def test_reset_stops_a_long_chunk_on_the_server_speaker(tmp_path):
     """一文が丸ごと一つの断片で来ても、サーバーのスピーカーは途中で止まる。"""
     writes: list = []

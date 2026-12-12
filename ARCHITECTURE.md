@@ -154,7 +154,8 @@ stream.stop(); stream.close()
   出ないよう、世代の確認と送信は同じロックの中で行う(`_publish_if_current()`)
 - MP3 の配信は閉じて消し、最終回答は新しい URL(`?v=`)で始める。PCM の配信は開いたまま
   中身だけ捨てる — StackChan は一つの message_id を一度しか購読しないので、閉じると
-  最終回答が届かない
+  最終回答が届かない。StackChan アドオンが既に gateway へ送った音は取り消せず、その
+  数秒ぶんは鳴り終わってから切り替わる
 
 ### `tools/speak/engine/`
 

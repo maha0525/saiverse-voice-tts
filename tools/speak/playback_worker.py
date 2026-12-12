@@ -597,9 +597,6 @@ class _TTSWorker:
         self._message_generations: Dict[str, int] = {}
         self._message_abort_events: Dict[str, threading.Event] = {}
         self._preempt_next_gen: Dict[str, int] = {}
-        # 打ち切りのあと、PCM の配信を開いたまま次の声を待っている message_id。
-        # ワーカースレッドだけが触る。
-        self._pcm_awaiting_restart: Set[str] = set()
         self._config: Dict[str, Any] = {}
         self._config_loaded = False
         self._lock = threading.Lock()
@@ -614,8 +611,6 @@ class _TTSWorker:
             self._message_abort_events = {}
         if not hasattr(self, "_preempt_next_gen"):
             self._preempt_next_gen = {}
-        if not hasattr(self, "_pcm_awaiting_restart"):
-            self._pcm_awaiting_restart = set()
 
     def _publish_if_current(
         self, message_id: Optional[str], generation: int, publish: Callable[[], None],
@@ -638,8 +633,9 @@ class _TTSWorker:
         if not message_id:
             return 0
         self._ensure_preempt_state()
-        with self._state_lock:
-            return self._message_generations.get(message_id, 0)
+        # 一回の読み取りなのでロックは取らない。取ると、_publish_if_current の DB への
+        # 書き込みを enqueue が待ち、再生成の API ではイベントループごと止まる。
+        return self._message_generations.get(message_id, 0)
 
     def _register_abort_event(
         self, message_id: str, generation: int, abort_event: threading.Event,
@@ -975,8 +971,6 @@ class _TTSWorker:
                             message_id, state.sample_rate, channels=1,
                         )
                         state.audio_stream_opened = True
-                        self._ensure_preempt_state()
-                        self._pcm_awaiting_restart.discard(message_id)
                         preempt_flag = self._consume_preempt_flag(
                             message_id, state.generation,
                         )
@@ -1123,7 +1117,10 @@ class _TTSWorker:
         違う。画面は新しい URL を知らせられて繋ぎ直すので、MP3 の配信は閉じて
         消し、遅れて来た古い URL の取得を 404 にする。物理ボディ (StackChan) は
         一つの message_id を一度しか購読せず、閉じると次の声が届かないので、PCM の
-        配信は開いたまま中身だけ捨てる。
+        配信は開いたまま、まだ渡していない音だけ捨てる。
+
+        PCM の配信はここでは閉じない。この一文が失敗しても続きの文が同じ配信に
+        流れる。発話が終わったら ``_process`` が閉じる。
         """
         if state.sd_stream is not None:
             try:
@@ -1141,10 +1138,6 @@ class _TTSWorker:
             if preempted:
                 audio_stream.discard_stream(message_id)
                 audio_stream.rewind_pcm_stream(message_id)
-                self._ensure_preempt_state()
-                self._pcm_awaiting_restart.add(message_id)
-            else:
-                audio_stream.close_pcm_stream(message_id)
             state.audio_stream_opened = False
         if message_id and state.message_id == message_id:
             if self._message_states.get(message_id) is state:
@@ -1435,16 +1428,23 @@ class _TTSWorker:
         try:
             self._process_current(job)
         finally:
-            # 打ち切りのあと次の声が一度も流れないまま発話が終わった。開いたままに
-            # した PCM の配信を閉じて、待っている物理ボディを解放する。
+            # 発話が終わった。声が一度も流れなかった・途中で失敗した・打ち切りの後に
+            # 続きが来なかった回でも PCM の配信を閉じて、待っている物理ボディを
+            # 解放する。打ち切られた回は、次の世代がここで閉じる。
             if (
                 job.message_id
                 and job.is_final
                 and job.generation >= self._current_generation(job.message_id)
-                and job.message_id in self._pcm_awaiting_restart
+                and job.message_id not in self._message_states
             ):
-                self._pcm_awaiting_restart.discard(job.message_id)
                 audio_stream.close_pcm_stream(job.message_id)
+
+    def _notify_no_audio(self, job: _Job, reason: str) -> None:
+        """「この吹き出しに音声は無い」を、打ち切られた声の分は出さずに知らせる。"""
+        self._publish_if_current(
+            job.message_id, job.generation,
+            lambda: notify_no_audio(job.message_id, reason, pulse_id=job.pulse_id),
+        )
 
     def _process_current(self, job: _Job) -> None:
         """打ち切られていない一件を合成して流す (``_process`` から呼ぶ)。"""
@@ -1465,10 +1465,9 @@ class _TTSWorker:
                     job.message_id,
                 )
                 self._clear_preempt_state(job.message_id, job.generation)
-                notify_no_audio(
-                    job.message_id,
+                self._notify_no_audio(
+                    job,
                     "no voiceable text was streamed for this message",
-                    pulse_id=job.pulse_id,
                 )
                 return
             self._finalize_message_state(state, job.message_id, job.pulse_id)
@@ -1478,14 +1477,13 @@ class _TTSWorker:
             setup = self._prepare_synthesis(job.persona_id)
         except VoiceUnavailable:
             self._clear_preempt_state(job.message_id, job.generation)
-            notify_no_audio(job.message_id, "no voice profile", pulse_id=job.pulse_id)
+            self._notify_no_audio(job, "no voice profile")
             return
         except _EngineInitError as exc:
             self._clear_preempt_state(job.message_id, job.generation)
-            notify_no_audio(
-                job.message_id,
+            self._notify_no_audio(
+                job,
                 f"engine '{exc.engine_name}' failed to initialize: {exc.cause}",
-                pulse_id=job.pulse_id,
             )
             return
         profile = setup.profile
@@ -1541,10 +1539,9 @@ class _TTSWorker:
                     engine_name, refused.cause,
                 )
                 self._clear_preempt_state(job.message_id, job.generation)
-                notify_no_audio(
-                    job.message_id,
+                self._notify_no_audio(
+                    job,
                     f"synthesis refused (engine={engine_name}): {refused.cause}",
-                    pulse_id=job.pulse_id,
                 )
                 return
             if ok:
@@ -1580,10 +1577,9 @@ class _TTSWorker:
                 # 無く、子プロセス側の _prepare_sys_path が失敗する)。待ち表示を
                 # 回し続けない。
                 self._clear_preempt_state(job.message_id, job.generation)
-                notify_no_audio(
-                    job.message_id,
+                self._notify_no_audio(
+                    job,
                     f"synthesis failed (engine={engine_name}): {exc}",
-                    pulse_id=job.pulse_id,
                 )
                 return
 

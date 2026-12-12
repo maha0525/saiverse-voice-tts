@@ -440,7 +440,7 @@ def close_pcm_stream(message_id: str) -> None:
         return
     with _STREAMS_LOCK:
         ctx = _PCM_STREAMS.get(str(message_id))
-        if ctx is None:
+        if ctx is None or ctx.closed:
             return
         ctx.closed = True
         consumers = list(ctx.consumers)
