@@ -89,6 +89,11 @@ _PCM_STREAMS: Dict[str, _PcmStreamContext] = {}
 _MP3_BITRATE = 128
 _MP3_QUALITY = 2  # 2-7 in lameenc; lower = higher quality / slower
 
+# PCM は、この秒数ごとに刻んで購読者の Queue に入れる。一文が丸ごと一つの断片で
+# 来るエンジンでも、購読者が受け取り済みの音を短く保ち、まだ受け取っていない音を
+# rewind_pcm_stream で捨てられるようにするため。
+_PCM_PIECE_SECONDS = 0.1
+
 
 def _make_encoder(sample_rate: int) -> Optional[Any]:
     """Create a new lameenc Encoder configured for mono 16-bit PCM input."""
@@ -410,10 +415,15 @@ def push_pcm_chunk(message_id: str, pcm_bytes: bytes) -> None:
         ctx = _PCM_STREAMS.get(str(message_id))
         if ctx is None:
             return
-        ctx.frames.append(pcm_bytes)
+        step = int(ctx.sample_rate * _PCM_PIECE_SECONDS) * 2 * ctx.channels
+        if step <= 0:  # 開く前の仮の登録 (sample_rate=0)
+            step = len(pcm_bytes)
+        pieces = [pcm_bytes[i:i + step] for i in range(0, len(pcm_bytes), step)]
+        ctx.frames.extend(pieces)
         consumers = list(ctx.consumers)
     for q in consumers:
-        q.put(pcm_bytes)
+        for piece in pieces:
+            q.put(piece)
 
 
 def rewind_pcm_stream(message_id: str) -> None:
