@@ -662,10 +662,10 @@ def test_physical_vessel_hears_the_final_answer_on_its_single_subscription(tmp_p
         h.worker._queue.join()
         got = _drain(q)
         assert got[-1] is None  # 最後は必ず終わりの印が届き、待ち続けない
-        assert [len(b) for b in got[:-1]] == ([4800] if final_text else [])
+        assert [len(b) for b in got[:-1]] == ([3200, 1600] if final_text else [])
         # 後から繋いだ購読者にも、捨てた声は流れない
         late = _drain(audio_stream.subscribe_pcm("m-vessel"))
-        assert [len(b) for b in late[:-1]] == ([4800] if final_text else [])
+        assert [len(b) for b in late[:-1]] == ([3200, 1600] if final_text else [])
 
 
 class _FailingEngine(_FakeStreamEngine):
@@ -684,9 +684,9 @@ class _FailingEngine(_FakeStreamEngine):
 
 @pytest.mark.parametrize("sentences, reset_before_last, expected", [
     # 途中経過の一文が失敗しても、切り替えの後の最終回答が同じ購読に届く
-    (["考えるね。", "失敗する文。", "答えだよ！"], True, [3200, 4800]),
+    (["考えるね。", "失敗する文。", "答えだよ！"], True, [3200, 3200, 1600]),
     # 切り替えが無いときも、失敗した文の続きが届く
-    (["考えるね。", "失敗する文。", "答えだよ！"], False, [3200, 4800]),
+    (["考えるね。", "失敗する文。", "答えだよ！"], False, [3200, 3200, 1600]),
     # 声が一度も出なくても、終わりの印は届く
     (["失敗する文。"], False, []),
     (["失敗する文。", "失敗する文。"], True, []),
@@ -733,7 +733,27 @@ def test_reset_drops_the_old_voice_even_after_a_failed_sentence(tmp_path):
         h.worker._queue.join()
         late = audio_stream.subscribe_pcm("m-stale")
         for q in (pending, late):
-            assert [b and len(b) for b in _drain(q)] == [4800, None]
+            assert [b and len(b) for b in _drain(q)] == [3200, 1600, None]
+
+
+def test_a_whole_sentence_reaches_the_vessel_in_small_pieces():
+    """一文が一つの断片で来ても刻んで渡し、受け取っていない残りは巻き戻しで捨てる。"""
+    voice = np.arange(2 * 16000, dtype=np.int16).tobytes()  # 2 秒
+    final = np.full(400, 7, dtype=np.int16).tobytes()
+    try:
+        early = audio_stream.subscribe_pcm("m-long")  # 開く前からの購読者
+        audio_stream.open_pcm_stream("m-long", 16000, channels=1)
+        audio_stream.push_pcm_chunk("m-long", voice)
+        late = audio_stream.subscribe_pcm("m-long")
+        assert _drain(late) == [voice[i:i + 3200] for i in range(0, len(voice), 3200)]
+
+        assert early.get_nowait() == voice[:3200]  # StackChan が一片だけ受け取った時点で
+        audio_stream.rewind_pcm_stream("m-long")   # 最終回答が始まった
+        audio_stream.push_pcm_chunk("m-long", final)
+        audio_stream.close_pcm_stream("m-long")
+        assert _drain(early) == [final, None]
+    finally:
+        audio_stream.discard_pcm_stream("m-long")
 
 
 def test_enqueue_does_not_wait_for_a_notice_being_written(tmp_path):
