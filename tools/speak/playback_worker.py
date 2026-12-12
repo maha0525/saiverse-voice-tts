@@ -7,6 +7,7 @@ Tool caller's perspective.
 from __future__ import annotations
 
 import atexit
+import inspect
 import io
 import json
 import logging
@@ -883,9 +884,23 @@ class _TTSWorker:
         stream_gen = None
         aborted = False
         try:
-            stream_gen = engine.synthesize_stream(
-                text=text, ref_audio=ref_audio, ref_text=ref_text, params=params,
-            )
+            stream_fn = engine.synthesize_stream
+            try:
+                stream_sig = inspect.signature(stream_fn)
+            except (TypeError, ValueError):
+                stream_sig = None
+            if stream_sig is not None and "abort_event" in stream_sig.parameters:
+                stream_gen = stream_fn(
+                    text=text,
+                    ref_audio=ref_audio,
+                    ref_text=ref_text,
+                    params=params,
+                    abort_event=state.abort_event,
+                )
+            else:
+                stream_gen = stream_fn(
+                    text=text, ref_audio=ref_audio, ref_text=ref_text, params=params,
+                )
             for chunk in stream_gen:
                 if state.abort_event.is_set():
                     aborted = True

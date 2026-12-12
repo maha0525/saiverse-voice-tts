@@ -11,6 +11,8 @@ import io
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -265,6 +267,47 @@ class SubprocessProxyTests(unittest.TestCase):
                 next_chunks[2].audio, np.array([2.0], dtype=np.float32)
             )
         finally:
+            eng.close()
+
+    def test_abort_event_interrupts_blocked_chunk_wait_immediately(self):
+        """フレーム待ち中に abort_event が立つと 120s/600s 待たず即中断し、次回も整合する。"""
+        orig_drain = subprocess_proxy._ABORT_DRAIN_TIMEOUT
+        subprocess_proxy._ABORT_DRAIN_TIMEOUT = 0.3
+        eng = SubprocessTTSEngine("gpt_sovits", {})
+        try:
+            # 1. 初回フレーム到着前 (HANG: 30s 停止) でも abort_event で即解除される
+            ev1 = threading.Event()
+            threading.Timer(0.15, ev1.set).start()
+            t0 = time.monotonic()
+            got1 = list(eng.synthesize_stream("HANG", ref_audio="/x.wav", abort_event=ev1))
+            elapsed1 = time.monotonic() - t0
+            self.assertEqual(got1, [])
+            self.assertLess(elapsed1, 1.5)
+            self.assertTrue(eng._needs_resync)
+
+            # 2. 次リクエストは残余をタイムアウト排出・再起動して正常に完了する
+            got2 = list(eng.synthesize_stream("FINAL", ref_audio="/x.wav"))
+            self.assertEqual(len(got2), 1)
+            np.testing.assert_array_almost_equal(got2[0].audio, np.array([99.0], dtype=np.float32))
+
+            # 3. 1 チャンク受信後の次フレーム待ち中でも abort_event で即解除される
+            ev2 = threading.Event()
+            gen = eng.synthesize_stream("STALL_AFTER_FIRST", ref_audio="/x.wav", abort_event=ev2)
+            first = next(gen)
+            np.testing.assert_array_almost_equal(first.audio, np.array([77.0], dtype=np.float32))
+            threading.Timer(0.15, ev2.set).start()
+            t1 = time.monotonic()
+            rest = list(gen)
+            elapsed2 = time.monotonic() - t1
+            self.assertEqual(rest, [])
+            self.assertLess(elapsed2, 1.5)
+
+            # 4. 続く final_answer リクエストは汚染されず [99.0] のみ返す
+            got3 = list(eng.synthesize_stream("FINAL", ref_audio="/x.wav"))
+            self.assertEqual(len(got3), 1)
+            np.testing.assert_array_almost_equal(got3[0].audio, np.array([99.0], dtype=np.float32))
+        finally:
+            subprocess_proxy._ABORT_DRAIN_TIMEOUT = orig_drain
             eng.close()
 
 

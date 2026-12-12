@@ -273,7 +273,11 @@ class RemoteGPTSoVITSEngine(TTSEngine):
         return (response.text or response.reason or "").strip()[:300]
 
     def _stream_chunks(
-        self, profile_id: str, text: str, params: Dict[str, Any],
+        self,
+        profile_id: str,
+        text: str,
+        params: Dict[str, Any],
+        abort_event: Optional[threading.Event] = None,
     ) -> Iterator[Tuple[np.ndarray, int]]:
         """POST a streaming synthesis and yield (audio, sample_rate) per frame.
 
@@ -313,12 +317,28 @@ class RemoteGPTSoVITSEngine(TTSEngine):
             # this wait only backs that up.
             backstop = self.timeout_sec + 5
             while True:
-                try:
-                    item = frames.get(timeout=backstop)
-                except queue.Empty:
-                    raise RuntimeError(
-                        f"remote GPT-SoVITS sent no data for {backstop:.0f}s"
-                    ) from None
+                if abort_event is None:
+                    try:
+                        item = frames.get(timeout=backstop)
+                    except queue.Empty:
+                        raise RuntimeError(
+                            f"remote GPT-SoVITS sent no data for {backstop:.0f}s"
+                        ) from None
+                else:
+                    deadline = time.monotonic() + backstop
+                    while True:
+                        if abort_event.is_set():
+                            return
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise RuntimeError(
+                                f"remote GPT-SoVITS sent no data for {backstop:.0f}s"
+                            ) from None
+                        try:
+                            item = frames.get(timeout=min(0.05, remaining))
+                            break
+                        except queue.Empty:
+                            continue
                 if item is _EOF:
                     raise RuntimeError("remote GPT-SoVITS closed the stream before its end")
                 if isinstance(item, BaseException):
@@ -376,17 +396,24 @@ class RemoteGPTSoVITSEngine(TTSEngine):
         ref_audio: Optional[str] = None,
         ref_text: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
+        abort_event: Optional[threading.Event] = None,
     ) -> Iterator[SynthesisChunk]:
         params = params or {}
         profile_id = self._profile_id(params)
         chunks: Optional[Iterator[Tuple[np.ndarray, int]]] = None
         try:
+            if abort_event is not None and abort_event.is_set():
+                return
             protocol = self._prepare(profile_id, ref_audio, ref_text)
+            if abort_event is not None and abort_event.is_set():
+                return
             if protocol < STREAM_PROTOCOL:
                 result = self._synthesize_wav(profile_id, text)
                 yield SynthesisChunk(audio=result.audio, sample_rate=result.sample_rate)
                 return
-            chunks = self._stream_chunks(profile_id, text, params)
+            chunks = self._stream_chunks(
+                profile_id, text, params, abort_event=abort_event,
+            )
             for audio, sample_rate in chunks:
                 yield SynthesisChunk(audio=audio, sample_rate=sample_rate)
         except (OSError, ValueError, sf.SoundFileError) as exc:

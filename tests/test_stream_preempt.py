@@ -448,3 +448,61 @@ def test_discarded_stream_does_not_create_hanging_placeholder_on_http_subscribe(
             assert audio_stream.has_stream(msg_id) is False
     finally:
         audio_stream.discard_stream(msg_id)
+
+
+def test_reset_interrupts_engine_blocked_waiting_for_next_chunk(tmp_path):
+    """reset_message_stream wakes a synthesis engine blocked waiting for its next chunk."""
+    events: list = []
+    meta: list = []
+    host_mods = _make_fake_host_modules(events, meta)
+    first_chunk_sent = threading.Event()
+    wait_interrupted = threading.Event()
+
+    class _BlockingAbortAwareEngine:
+        supports_streaming = True
+
+        def synthesize_stream(self, text, ref_audio=None, ref_text=None, params=None, abort_event=None):
+            if text == "長い独り言。":
+                yield SimpleNamespace(audio=np.full(1600, 0.2, dtype=np.float32), sample_rate=16000)
+                first_chunk_sent.set()
+                # Simulate a subprocess/HTTP wait up to 30s for the next chunk
+                assert abort_event is not None
+                if abort_event.wait(timeout=30.0):
+                    wait_interrupted.set()
+                    return
+                yield SimpleNamespace(audio=np.full(1600, 0.2, dtype=np.float32), sample_rate=16000)
+            else:
+                yield SimpleNamespace(audio=np.full(2400, 0.6, dtype=np.float32), sample_rate=16000)
+
+        def synthesize(self, text, **_kwargs):
+            return SimpleNamespace(audio=np.zeros(400, dtype=np.float32), sample_rate=16000, duration_ms=25)
+
+    engine = _BlockingAbortAwareEngine()
+    worker = playback_worker._TTSWorker()
+    msg_id = "msg-blocked-chunk-wait"
+    with patch.dict(sys.modules, host_mods), \
+         patch.object(worker, "_prepare_synthesis", return_value=_make_setup(engine, streaming=True)), \
+         patch.object(worker, "_apply_pronunciation", side_effect=lambda t, *_: t), \
+         patch.object(playback_worker, "_out_dir", return_value=tmp_path):
+        try:
+            j_comm = worker.enqueue("長い独り言。", "p1", message_id=msg_id, pulse_id="pulse-blk", sub_seq=1, is_final=False)
+            assert first_chunk_sent.wait(timeout=5.0)
+
+            t0 = time.monotonic()
+            worker.reset_message_stream(msg_id, pulse_id="pulse-blk")
+            assert wait_interrupted.wait(timeout=2.0)
+            assert time.monotonic() - t0 < 2.0
+
+            j_final = worker.enqueue("答えだよ！", "p1", message_id=msg_id, pulse_id="pulse-blk", sub_seq=2, is_final=True)
+            worker._queue.join()
+            assert audio_stream.has_stream(msg_id, version=j_comm) is False
+            assert audio_stream.has_stream(msg_id, version=j_final) is True
+        finally:
+            worker.shutdown()
+            audio_stream.discard_stream(msg_id)
+            audio_stream.discard_pcm_stream(msg_id)
+
+    ev_names = [e["event"] for e in events]
+    assert ev_names == ["audio_ready", "audio_preempt", "audio_ready", "audio_completed"]
+    assert events[2]["data"]["preempt"] is True
+    assert events[2]["data"]["audio_stream_url"].endswith(f"?v={j_final}")
