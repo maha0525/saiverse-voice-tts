@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -655,6 +656,102 @@ class RemoteServerEndToEndTests(unittest.TestCase):
         self.assertEqual(self.engine.finished[-1][:2], ("hello", "closed"))
         self.engine.delay = 0.0
         self.assertEqual(len(list(self._stream())), 3)
+
+    def test_abort_event_unblocks_stalled_remote_stream_without_waiting_for_close(self):
+        """Pausing between frames on a real HTTP stream aborts immediately on abort_event
+        even when the server holds the connection open, and the next request succeeds."""
+        client = RemoteGPTSoVITSEngine({
+            "gpt_sovits_remote_url": self.srv.url, "gpt_sovits_remote_timeout_sec": 10,
+        })
+        self.addCleanup(client.close)
+        abort_ev = threading.Event()
+        stream = client.synthesize_stream(
+            "commentary", str(self.ref), "参照音声です",
+            {"persona_id": "persona_1", "gap": 1.5, "chunks": 10},
+            abort_event=abort_ev,
+        )
+        first = next(stream)
+        self.assertEqual(first.sample_rate, SAMPLE_RATE)
+
+        threading.Timer(0.1, abort_ev.set).start()
+        t0 = time.monotonic()
+        rest = list(stream)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(rest, [])
+        # Must abort well before the 1.5s server gap and 10s socket timeout!
+        self.assertLess(elapsed, 0.8)
+
+        # Follow-up final_answer request works cleanly (server aborts commentary early
+        # instead of running all 10 chunks * 1.5s = 13.5s).
+        final_chunks = list(client.synthesize_stream(
+            "final", str(self.ref), "参照音声です", {"persona_id": "persona_1"},
+        ))
+        self.assertEqual(len(final_chunks), 3)
+        self.assertEqual(self.engine.finished[-2][:2], ("commentary", "closed"))
+        self.assertLess(self.engine.finished[-2][2], 10)
+
+    def test_abort_does_not_block_on_buffered_reader_close_lock(self):
+        """If response.close() shares a lock with a blocked response.raw.read(), aborting
+        returns immediately and hands response.close() off to the reader thread."""
+        self.engine.delay = 0.0
+        read_lock = threading.Lock()
+        release_read = threading.Event()
+        close_called = threading.Event()
+        close_count = 0
+        first_chunk = ipc.frame_bytes(
+            ipc.encode_chunk(np.full(4, 0.5, dtype=np.float32), 24000)
+        )
+
+        class _LockingRaw:
+            def __init__(self):
+                self._buf = io.BytesIO(first_chunk)
+
+            def read(self, n=-1):
+                with read_lock:
+                    data = self._buf.read(n)
+                    if data:
+                        return data
+                    release_read.wait(timeout=5.0)
+                    return b""
+
+        class _LockingResponse:
+            status_code = 200
+            raw = _LockingRaw()
+
+            def close(self):
+                nonlocal close_count
+                with read_lock:
+                    close_count += 1
+                    close_called.set()
+
+        mock_http = MagicMock()
+        mock_http.get.return_value = _response(body={"ok": True, "engine": "gpt_sovits", "protocol": 2})
+        mock_http.post.return_value = _LockingResponse()
+        with patch("requests.Session", return_value=mock_http):
+            eng = RemoteGPTSoVITSEngine({
+                "gpt_sovits_remote_url": "http://tts.invalid",
+                "gpt_sovits_remote_timeout_sec": 10,
+            })
+            abort_ev = threading.Event()
+            stream = eng.synthesize_stream(
+                "commentary", params={"persona_id": "synthetic"}, abort_event=abort_ev,
+            )
+            first = next(stream)
+            self.assertEqual(len(first.audio), 4)
+
+            threading.Timer(0.1, abort_ev.set).start()
+            t0 = time.monotonic()
+            rest = list(stream)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rest, [])
+            # Must NOT deadlock waiting for release_read / response.close()!
+            self.assertLess(elapsed, 1.5)
+            self.assertFalse(close_called.is_set())
+
+            # Once the blocked read unwinds, the reader closes response exactly once.
+            release_read.set()
+            self.assertTrue(close_called.wait(timeout=2.0))
+            self.assertEqual(close_count, 1)
 
     def test_timeout_is_the_longest_gap_between_data(self):
         client = RemoteGPTSoVITSEngine({

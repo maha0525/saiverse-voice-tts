@@ -25,10 +25,11 @@ import logging
 import math
 import mimetypes
 import queue
+import socket
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
 import numpy as np
@@ -301,6 +302,22 @@ class RemoteGPTSoVITSEngine(TTSEngine):
         except requests.RequestException as exc:
             LOGGER.error("remote GPT-SoVITS POST /synthesize failed: %s", exc)
             raise RuntimeError(f"remote GPT-SoVITS POST /synthesize failed: {exc}") from exc
+        reader_thread: Optional[threading.Thread] = None
+        close_on_reader_exit = threading.Event()
+        close_lock = threading.Lock()
+        response_closed = False
+
+        def _close_response_once() -> None:
+            nonlocal response_closed
+            with close_lock:
+                if response_closed:
+                    return
+                response_closed = True
+            try:
+                response.close()
+            except Exception:
+                pass
+
         try:
             if response.status_code >= 400:
                 reason = self._error_reason(response)
@@ -309,10 +326,13 @@ class RemoteGPTSoVITSEngine(TTSEngine):
                     f"remote GPT-SoVITS POST /synthesize failed: HTTP {response.status_code}{suffix}"
                 )
             frames: "queue.Queue[Any]" = queue.Queue()
-            threading.Thread(
-                target=_read_frames, args=(response.raw, frames),
-                name="voice-tts-remote-reader", daemon=True,
-            ).start()
+            reader_thread = threading.Thread(
+                target=_read_frames,
+                args=(response.raw, frames, close_on_reader_exit, _close_response_once),
+                name="voice-tts-remote-reader",
+                daemon=True,
+            )
+            reader_thread.start()
             # The reader's socket read times out after timeout_sec without data;
             # this wait only backs that up.
             backstop = self.timeout_sec + 5
@@ -355,9 +375,19 @@ class RemoteGPTSoVITSEngine(TTSEngine):
                 else:  # end
                     return
         finally:
-            # Closing mid-stream drops the connection, so the server stops
-            # synthesizing at its next write and serves the next request.
-            response.close()
+            if reader_thread is not None and reader_thread.is_alive():
+                # Interrupt the socket without calling response.close() while
+                # _read_frames holds BufferedReader's internal lock: calling
+                # response.close() synchronously here can block until the socket
+                # timeout expires (up to 120s). Hand off response.close() to the
+                # reader's finally block once the blocked read unwinds.
+                close_on_reader_exit.set()
+                _shutdown_response_socket(response)
+                reader_thread.join(timeout=0.05)
+                if not reader_thread.is_alive():
+                    _close_response_once()
+            else:
+                _close_response_once()
 
     # -- TTSEngine interface -------------------------------------------
 
@@ -431,11 +461,38 @@ class RemoteGPTSoVITSEngine(TTSEngine):
         self._http.close()
 
 
-def _read_frames(raw: Any, frames: "queue.Queue[Any]") -> None:
+def _shutdown_response_socket(response: Any) -> None:
+    """Best-effort TCP shutdown of the underlying urllib3 socket without taking
+    BufferedReader's lock. Wakes blocked reads on POSIX and signals disconnect
+    to the remote synthesis server immediately.
+    """
+    raw = getattr(response, "raw", None)
+    if raw is None:
+        return
+    fp = getattr(raw, "_fp", None)
+    sock = getattr(getattr(getattr(fp, "fp", None), "raw", None), "_sock", None)
+    if sock is None:
+        sock = getattr(getattr(raw, "_connection", None), "sock", None)
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _read_frames(
+    raw: Any,
+    frames: "queue.Queue[Any]",
+    close_on_exit: Optional[threading.Event] = None,
+    close_response: Optional[Callable[[], None]] = None,
+) -> None:
     """Read length-prefixed frames from the HTTP body until it ends.
 
     Puts each payload, then ``_EOF`` at the end of the body, or the exception
-    that stopped the read (connection reset, read timeout).
+    that stopped the read (connection reset, read timeout). When
+    ``close_on_exit`` is set by an aborting consumer, closes the response once
+    the read loop unwinds so the consumer never blocks on BufferedReader's lock.
     """
     try:
         while True:
@@ -445,8 +502,11 @@ def _read_frames(raw: Any, frames: "queue.Queue[Any]") -> None:
             frames.put(payload)
     except Exception as exc:
         frames.put(exc)
-        return
-    frames.put(_EOF)
+    else:
+        frames.put(_EOF)
+    finally:
+        if close_on_exit is not None and close_on_exit.is_set() and close_response is not None:
+            close_response()
 
 
 def _join(chunks: List[Tuple[np.ndarray, int]]) -> SynthesisResult:
