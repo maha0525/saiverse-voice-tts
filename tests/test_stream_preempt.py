@@ -388,3 +388,63 @@ def test_addon_manifest_declares_stop_audio_client_action():
     assert stop_action["requires_active_tab"] is False
     assert stop_action["requires_enabled_param"] == "client_side_playback"
     assert "on_failure_endpoint" not in stop_action
+
+
+def test_normal_finalize_retains_closed_stream_for_late_http_subscribers(tmp_path):
+    """Short utterances keep their closed stream context so late HTTP fetches replay and end."""
+    import api_routes
+
+    events: list = []
+    meta: list = []
+    host_mods = _make_fake_host_modules(events, meta)
+    audio = np.full(1600, 0.3, dtype=np.float32)
+    engine = _FakeStreamEngine({"こんにちは。": [(audio, 16000)]})
+    worker = playback_worker._TTSWorker()
+    msg_id = "msg-short-finalize"
+    with patch.dict(sys.modules, host_mods), \
+         patch.object(worker, "_prepare_synthesis", return_value=_make_setup(engine, streaming=True)), \
+         patch.object(worker, "_apply_pronunciation", side_effect=lambda t, *_: t), \
+         patch.object(playback_worker, "_out_dir", return_value=tmp_path):
+        try:
+            job_id = worker.enqueue("こんにちは。", "p1", message_id=msg_id, pulse_id="pulse-short", sub_seq=1, is_final=True)
+            worker._queue.join()
+            assert msg_id not in worker._message_states
+            assert audio_stream.has_stream(msg_id, version=job_id) is True
+
+            with patch.object(api_routes, "_audio_stream_module", return_value=audio_stream):
+                resp = asyncio.run(api_routes.stream_audio(msg_id, v=job_id, manager=None))
+
+                async def _collect():
+                    return [chunk async for chunk in resp.body_iterator]
+
+                chunks = asyncio.run(_collect())
+            assert len(chunks) >= 1
+            assert b"".join(chunks)
+        finally:
+            worker.shutdown()
+            audio_stream.discard_stream(msg_id)
+            audio_stream.discard_pcm_stream(msg_id)
+
+
+def test_discarded_stream_does_not_create_hanging_placeholder_on_http_subscribe():
+    """Discarded streams reject HTTP subscriptions cleanly instead of creating an orphan placeholder."""
+    import api_routes
+
+    msg_id = "msg-discarded-race"
+    audio_stream.discard_stream(msg_id)
+    try:
+        with patch.object(api_routes, "_audio_stream_module", return_value=audio_stream):
+            async def _collect_body():
+                return [c async for c in api_routes._stream_body(msg_id, version="v-old")]
+
+            assert asyncio.run(_collect_body()) == []
+            assert audio_stream.has_stream(msg_id) is False
+
+            # Simulate race: has_active_stream succeeded right before discard_stream ran.
+            with patch.object(api_routes, "has_active_stream", return_value=True):
+                with pytest.raises(HTTPException) as exc_info:
+                    asyncio.run(api_routes.stream_audio(msg_id, v="v-old", manager=None))
+                assert exc_info.value.status_code == 404
+            assert audio_stream.has_stream(msg_id) is False
+    finally:
+        audio_stream.discard_stream(msg_id)

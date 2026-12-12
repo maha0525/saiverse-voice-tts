@@ -55,6 +55,15 @@ while True:
     if text == "HANG":
         time.sleep(30)
         continue
+    if text == "STALL_AFTER_FIRST":
+        write_frame(proto_out, encode_chunk(np.array([77.0], dtype=np.float32), 32000))
+        time.sleep(30)
+        write_frame(proto_out, encode_end())
+        continue
+    if text == "FINAL":
+        write_frame(proto_out, encode_chunk(np.array([99.0], dtype=np.float32), 32000))
+        write_frame(proto_out, encode_end())
+        continue
     if text == "WHOAMI":
         # 起動の形を親へ返す: [--engine の値が irodori か, 環境変数の目印]
         is_irodori = 1.0 if sys.argv[sys.argv.index("--engine") + 1] == "irodori" else 0.0
@@ -199,6 +208,62 @@ class SubprocessProxyTests(unittest.TestCase):
             with self.assertRaises(subprocess_proxy.WorkerEnvError):
                 list(eng.synthesize_stream("hello", ref_audio="/x.wav"))
             self.assertIsNone(eng._proc)
+        finally:
+            eng.close()
+
+    def test_early_stream_close_drains_leftover_frames_before_next_request(self):
+        """途中 close() しても残余フレームを end まで読み捨て、次リクエストに混入しない。"""
+        eng = SubprocessTTSEngine("gpt_sovits", {})
+        try:
+            gen = eng.synthesize_stream("hello", ref_audio="/x.wav")
+            first = next(gen)
+            np.testing.assert_array_almost_equal(first.audio, np.array([0.0], dtype=np.float32))
+            pid_before = eng._proc.pid if eng._proc is not None else None
+            gen.close()
+            # 正常に end まで読み捨てたので、ウォームな子プロセスがそのまま維持される
+            self.assertIsNotNone(eng._proc)
+            self.assertEqual(eng._proc.pid, pid_before)
+
+            next_chunks = list(eng.synthesize_stream("FINAL", ref_audio="/x.wav"))
+            self.assertEqual(len(next_chunks), 1)
+            np.testing.assert_array_almost_equal(
+                next_chunks[0].audio, np.array([99.0], dtype=np.float32)
+            )
+        finally:
+            eng.close()
+
+    def test_early_stream_close_kills_stalled_worker_on_drain_timeout(self):
+        """残余応答がドレイン期限内に終わらなければ子プロセスを落として次回再起動する。"""
+        orig_drain = subprocess_proxy._ABORT_DRAIN_TIMEOUT
+        subprocess_proxy._ABORT_DRAIN_TIMEOUT = 0.3
+        eng = SubprocessTTSEngine("gpt_sovits", {})
+        try:
+            gen = eng.synthesize_stream("STALL_AFTER_FIRST", ref_audio="/x.wav")
+            first = next(gen)
+            np.testing.assert_array_almost_equal(first.audio, np.array([77.0], dtype=np.float32))
+            gen.close()
+            self.assertIsNone(eng._proc)
+
+            next_chunks = list(eng.synthesize_stream("FINAL", ref_audio="/x.wav"))
+            self.assertEqual(len(next_chunks), 1)
+            np.testing.assert_array_almost_equal(
+                next_chunks[0].audio, np.array([99.0], dtype=np.float32)
+            )
+        finally:
+            subprocess_proxy._ABORT_DRAIN_TIMEOUT = orig_drain
+            eng.close()
+
+    def test_error_frame_drains_trailing_end_before_next_request(self):
+        """エラー応答の直後の end フレームが次回リクエストへ残らない。"""
+        eng = SubprocessTTSEngine("gpt_sovits", {})
+        try:
+            with self.assertRaises(RuntimeError):
+                list(eng.synthesize_stream("BOOM", ref_audio="/x.wav"))
+            next_chunks = list(eng.synthesize_stream("hello", ref_audio="/x.wav"))
+            self.assertEqual(len(next_chunks), 3)
+            np.testing.assert_array_almost_equal(
+                next_chunks[2].audio, np.array([2.0], dtype=np.float32)
+            )
         finally:
             eng.close()
 

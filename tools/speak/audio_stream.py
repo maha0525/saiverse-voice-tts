@@ -243,12 +243,18 @@ def close_stream(message_id: str) -> None:
 
 
 def subscribe(
-    message_id: str, version: Optional[str] = None
+    message_id: str,
+    version: Optional[str] = None,
+    *,
+    create_placeholder: bool = True,
 ) -> "Optional[Queue[Optional[bytes]]]":
     """Subscribe a new consumer. Returns a queue seeded with all frames so far.
 
     If ``version`` is supplied and the active stream carries a different
     version, returns ``None`` so stale clients cannot consume a reopened stream.
+    When ``create_placeholder`` is ``False`` and no stream context exists (e.g.
+    already discarded during preemption), returns ``None`` instead of creating
+    an empty placeholder that would never receive frames.
     """
     if not message_id:
         return None
@@ -256,6 +262,12 @@ def subscribe(
     with _STREAMS_LOCK:
         ctx = _STREAMS.get(str(message_id))
         if ctx is None:
+            if not create_placeholder:
+                LOGGER.debug(
+                    "audio_stream subscribe rejected missing stream: msg=%s version=%s",
+                    message_id, version,
+                )
+                return None
             # subscribe-before-open: create empty placeholder context so the
             # consumer queue is registered and ready when open_stream()
             # arrives. encoder/sample_rate will be filled by open_stream().

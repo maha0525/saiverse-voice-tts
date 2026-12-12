@@ -99,15 +99,28 @@ def _playback_worker_module() -> Any:
     return sys.modules.get("tools._loaded.speak.playback_worker")
 
 
-def subscribe_stream(message_id: str, version: Optional[str] = None) -> Any:
+def subscribe_stream(
+    message_id: str,
+    version: Optional[str] = None,
+    *,
+    create_placeholder: bool = True,
+) -> Any:
     mod = _audio_stream_module()
     if mod is None:
         return None
-    if version is not None:
+    if not create_placeholder or version is not None:
         try:
-            return mod.subscribe(message_id, version=version)
+            return mod.subscribe(
+                message_id,
+                version=version,
+                create_placeholder=create_placeholder,
+            )
         except TypeError:
-            pass
+            if version is not None:
+                try:
+                    return mod.subscribe(message_id, version=version)
+                except TypeError:
+                    pass
     return mod.subscribe(message_id)
 
 
@@ -224,19 +237,27 @@ _CONSUMER_POLL_INTERVAL = 0.5
 
 
 async def _stream_body(
-    message_id: str, version: Optional[str] = None
+    message_id: str,
+    version: Optional[str] = None,
+    *,
+    pre_subscribed_queue: Any = None,
 ) -> AsyncIterator[bytes]:
     """Yield MP3 bytes from the in-process broadcast stream as they arrive.
 
     Each call to this generator subscribes a new private consumer queue to
-    the broadcast. The queue is seeded with frames already emitted so that
-    multiple clients (browser + retry + curl 等) can all replay the full
-    stream from the start.
+    the broadcast (or consumes ``pre_subscribed_queue`` when already attached
+    atomically by ``stream_audio``). The queue is seeded with frames already
+    emitted so that multiple clients (browser + retry + curl 等) can all replay
+    the full stream from the start.
 
     The wait for each chunk is bounded by ``_CONSUMER_POLL_INTERVAL`` so that
     the executor thread is never pinned by a stream that never closes.
     """
-    q = subscribe_stream(message_id, version=version)
+    q = (
+        pre_subscribed_queue
+        if pre_subscribed_queue is not None
+        else subscribe_stream(message_id, version=version, create_placeholder=False)
+    )
     if q is None:
         # Race: stream was discarded between the pre-check in stream_audio
         # and this generator starting. End the stream so the client retries
@@ -273,7 +294,7 @@ async def stream_audio(
       - MP3 is a pure concatenation of frames with no container-level size
         requirement, so chunked transfer works natively in all browsers.
 
-    If no stream is open for this message_id (合成完了後 or 合成未開始 or
+    If no stream is open for this message_id (破棄済み or 合成未開始 or
     旧 version クエリ), returns 404 so the client falls back cleanly.
     """
     if not has_active_stream(message_id, version=v):
@@ -281,8 +302,14 @@ async def stream_audio(
             status_code=404,
             detail="no active stream (use /audio/{message_id} for completed file)",
         )
+    q = subscribe_stream(message_id, version=v, create_placeholder=False)
+    if q is None:
+        raise HTTPException(
+            status_code=404,
+            detail="no active stream (use /audio/{message_id} for completed file)",
+        )
     return StreamingResponse(
-        _stream_body(message_id, version=v),
+        _stream_body(message_id, version=v, pre_subscribed_queue=q),
         media_type="audio/mpeg",
     )
 

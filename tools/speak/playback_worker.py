@@ -1018,6 +1018,10 @@ class _TTSWorker:
                     message_id, sub_seq,
                 )
         finally:
+            if aborted or state.abort_event.is_set():
+                # 打ち切り時はジェネレータ close (子プロセス残余フレームのドレイン等)
+                # より先にスピーカーと HTTP/PCM ストリームを即座に止める。
+                self._teardown_message_state(state, message_id)
             close_gen = getattr(stream_gen, "close", None)
             if callable(close_gen):
                 try:
@@ -1098,15 +1102,11 @@ class _TTSWorker:
                 pass
             state.sd_stream = None
 
-        # audio_stream registry を閉じる
+        # audio_stream registry を閉じる (正常完了時は後追い購読者向けに閉じた
+        # コンテキストを残し、蓄積フレーム + _SENTINEL を再生できるようにする)
         if state.audio_stream_opened and message_id:
             audio_stream.close_stream(message_id)
             audio_stream.close_pcm_stream(message_id)
-            # Remove aborted/failed stream from the registry immediately after
-            # sending _SENTINEL to active subscribers so late `?v=OLD` fetches
-            # get 404 instead of replaying preempted commentary audio.
-            audio_stream.discard_stream(message_id)
-            audio_stream.discard_pcm_stream(message_id)
             state.audio_stream_opened = False
 
         # state を dict から外す (= 同 message_id の次の発話用に空ける)
